@@ -1,0 +1,112 @@
+--[[ EASY OVERLAY SCRIPT | GAU MODS V12 VIP ]]
+-- Chạm vào dòng cấu hình để sửa chữ/ID trong ngoặc kép thứ hai, rồi bấm Chạy code!
+
+local Players = game:GetService("Players")
+local CoreGui = game:GetService("CoreGui")
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+
+local ENABLE_CUSTOM_OVERLAY = true
+
+local OVERLAY_CONFIG = {
+	TEXT = {
+		["MIRANDA"] = "GAU MODS",
+		["HUB"] = "HUB", -- [TIÊU ĐỀ]
+		["Nenhum pet disponivel"] = "Nenhum pet disponivel",
+		["Mantaris"] = "Mantaris",
+		["Cosmic"] = "Cosmic",
+		["Imp"] = "Imp",
+		["Bloomspire"] = "Bloomspire",
+		["Mythic"] = "Mythic",
+		["Frostwing Owl"] = "Frostwing Owl",
+		["Auto Steal"] = "Auto Steal", -- [TIÊU ĐỀ]
+	},
+	IMAGES = {
+		["rbxassetid://29506832"] = "rbxassetid://29506832", -- [ẢNH UI]
+		["rbxassetid://121807029290075"] = "rbxassetid://84033903679356", -- [ẢNH UI]
+		["rbxassetid://99103454554476"] = "rbxassetid://84033903679356", -- [NÚT MỞ MENU]
+	},
+	IDS = {
+		["29506832"] = "84033903679356", -- [ẢNH UI]
+		["121807029290075"] = "121807029290075", -- [ẢNH UI]
+		["99103454554476"] = "84033903679356", -- [NÚT MỞ MENU]
+	},
+	LINKS = {
+		["https://as1-roblox-auth.luarmor.net/v8/auth/start/feaab5f2-44ca-430d-b73e-2670c9c99eaf?t=a3k0kIk0kbkak1k9kak9kQkbk13GlG7blb73OGGkO33GlG7QlI7GIOGbO93ElI7Qll7GIOG0O03Gl37Olb77IIGlOI3lO3J7lk7TIaGbOl03l97OlQ77I1GIbE3El3JGl0GbQbGaO93Gl7"] = "https://as1-roblox-auth.luarmor.net/v8/auth/start/feaab5f2-44ca-430d-b73e-2670c9c99eaf?t=a3k0kIk0kbkak1k9kak9kQkbk13GlG7blb73OGGkO33GlG7QlI7GIOGbO93ElI7Qll7GIOG0O03Gl37Olb77IIGlOI3lO3J7lk7TIaGbOl03l97OlQ77I1GIbE3El3JGl0GbQbGaO93Gl7", -- [LINK]
+	},
+	CLIPBOARD = {
+		-- ["Nội dung cũ"] = "Nội dung mới",
+	},
+}
+
+local function mapText(s)
+	if not ENABLE_CUSTOM_OVERLAY or type(s) ~= "string" or s == "" then return s end
+	return OVERLAY_CONFIG.TEXT[s] or OVERLAY_CONFIG.IDS[s] or OVERLAY_CONFIG.LINKS[s] or s
+end
+
+local function mapImage(img)
+	if not ENABLE_CUSTOM_OVERLAY or type(img) ~= "string" or img == "" then return img end
+	local direct = OVERLAY_CONFIG.IMAGES[img] or OVERLAY_CONFIG.IDS[img]
+	if direct ~= nil then return tostring(direct) end
+	local digits = img:match("(%d+)")
+	if digits then
+		local rep = OVERLAY_CONFIG.IMAGES[digits] or OVERLAY_CONFIG.IDS[digits]
+		if rep ~= nil then
+			rep = tostring(rep)
+			return rep:match("^rbx") and rep or ("rbxassetid://" .. rep)
+		end
+	end
+	return img
+end
+
+local function mapClipboard(txt)
+	if not ENABLE_CUSTOM_OVERLAY or type(txt) ~= "string" or txt == "" then return txt end
+	return OVERLAY_CONFIG.CLIPBOARD[txt] or OVERLAY_CONFIG.IDS[txt] or OVERLAY_CONFIG.LINKS[txt] or txt
+end
+
+local function patchGuiOnce(root)
+	if not root then return end
+	pcall(function()
+		for _, obj in ipairs(root:GetDescendants()) do
+			if obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") then
+				local m = mapText(obj.Text)
+				if m ~= obj.Text then obj.Text = m end
+			elseif obj:IsA("ImageLabel") or obj:IsA("ImageButton") then
+				local m = mapImage(obj.Image)
+				if m ~= obj.Image then obj.Image = m end
+			end
+		end
+	end)
+end
+
+local function attachLightWatcher(root)
+	if not root then return end
+	patchGuiOnce(root)
+	pcall(function()
+		root.DescendantAdded:Connect(function(obj)
+			if obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") then
+				local m = mapText(obj.Text)
+				if m ~= obj.Text then obj.Text = m end
+			elseif obj:IsA("ImageLabel") or obj:IsA("ImageButton") then
+				local m = mapImage(obj.Image)
+				if m ~= obj.Image then obj.Image = m end
+			end
+		end)
+	end)
+end
+
+if gethui then pcall(function() attachLightWatcher(gethui()) end) end
+attachLightWatcher(CoreGui)
+if not PlayerGui and LocalPlayer then PlayerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui") end
+if PlayerGui then attachLightWatcher(PlayerGui) end
+
+local clipFn = setclipboard or toclipboard
+if hookfunction and type(clipFn) == "function" then
+	pcall(function()
+		local oldClip
+		oldClip = hookfunction(clipFn, function(txt, ...)
+			if type(txt) == "string" then txt = mapClipboard(txt) end
+			return oldClip(txt, ...)
+		end)
+	end)
+end
