@@ -1,18 +1,33 @@
+-- =================================
+-- GAU MODS - 3 LINK LOADER
+-- =================================
+
 local links = {
-    "https://raw.githubusercontent.com/diephang2023-arch/MENU-GAU-MODS/refs/heads/main/ai%20h%E1%BB%8Fi.txt",
-    "https://raw.githubusercontent.com/miirandahub/loader/refs/heads/main/stealeggies"
+    "https://raw.githubusercontent.com/diephang2023-arch/MENU-GAU-MODS/refs/heads/main/Anti%20hit",
+
+    "https://raw.githubusercontent.com/miirandahub/loader/refs/heads/main/stealeggies",
+
+    "https://raw.githubusercontent.com/diephang2023-arch/MENU-GAU-MODS/refs/heads/main/Mirandax%20gaumods"
 }
 
-for _, url in ipairs(links) do
+for i, url in ipairs(links) do
+    print("[GAU MODS] Đang tải link " .. i)
+
     local success, err = pcall(function()
         local source = game:HttpGet(url)
-        local fn = loadstring(source)
-        if fn then
-            fn()
-        end
+        assert(type(source) == "string" and #source > 0, "Source rỗng")
+
+        local func, compileError = loadstring(source)
+        assert(func, compileError or "Lỗi biên dịch")
+
+        func()
     end)
 
-    if not success then
-        warn("Lỗi khi chạy script từ link: " .. tostring(url) .. " | Chi tiết: " .. tostring(err))
+    if success then
+        print("[GAU MODS] Link " .. i .. " đã chạy")
+    else
+        warn("[GAU MODS] Link " .. i .. " lỗi: " .. tostring(err))
     end
 end
+
+print("[GAU MODS] Hoàn tất!")
