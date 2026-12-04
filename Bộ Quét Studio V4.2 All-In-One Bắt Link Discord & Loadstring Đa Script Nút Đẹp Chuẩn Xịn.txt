@@ -1,0 +1,2797 @@
+--[[ =====================================================================
+     GAU MODS - STUDIO ALL-IN-ONE V4.2 VIP
+     - Xóa sạch phần quản lý/chỉnh sửa file đã lưu (folder delta/)
+     - Bắt & sao chép link Discord (discord.gg/..., discord.com/invite/...)
+       trong từng script / UI / clipboard
+     - Tích hợp khay/nút Loadstring Script Khác (chạy nhiều script khác nhau
+       và tự quét chữ/ảnh/link Discord của từng script vừa load)
+     - Thiết kế lại toàn bộ nút bấm sắc nét, đồng bộ, bo góc & viền đẹp,
+       không còn nút bị lệch/dính/nhìn thô
+     - Giữ nút [⏸ Dừng / 🔄 Quét], [🗑 Xóa], tìm kiếm 0/0 & ↑/↓,
+       âm thanh click rbxassetid://124993589864467, popup Hủy/Lưu
+       và Xem Ảnh Nhanh VIP
+===================================================================== ]]
+
+local Players = game:GetService("Players")
+local CoreGui = game:GetService("CoreGui")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local ContentProvider = game:GetService("ContentProvider")
+local SoundService = game:GetService("SoundService")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+
+-- =====================================================================
+-- 1. CẤU HÌNH CƠ BẢN & LỚP PHỦ THAY THẾ
+-- =====================================================================
+local STUDIO_VERSION_TAG = "ALL-IN-ONE V4.2 VIP"
+local SPLASH_HOLD_SECONDS = 0.5
+
+local TOGGLE_CIRCLE_IMAGE_ID = "rbxassetid://84033903679356"
+local TOGGLE_CIRCLE_SIZE = 46
+local BUTTON_CLICK_SOUND_ID = "rbxassetid://124993589864467"
+
+local AUTO_STOP_SECONDS = 25
+local ENABLE_CUSTOM_OVERLAY = true
+local MAX_RENDER_LINES = 360
+
+local OVERLAY_CONFIG = {
+	TEXT = {},
+	IMAGES = {},
+	IDS = {},
+	LINKS = {},
+	CLIPBOARD = {},
+}
+
+-- =====================================================================
+-- 2. KHO DỮ LIỆU GỐC & TRẠNG THÁI QUÉT
+-- =====================================================================
+local SELF_SIGNATURE = "--[[ GAU_STUDIO_ALL_IN_ONE_V4_2_VIP_SELF_IGNORE ]]"
+
+local anyScriptExecuted = false
+local scanActive = false
+local manualPaused = false
+local scanSessionId = 0
+local existingGuis = setmetatable({}, { __mode = "k" })
+local trackedTargetGuis = setmetatable({}, { __mode = "k" })
+local hookedObjects = setmetatable({}, { __mode = "k" })
+
+local SYSTEM_GUI_BLACKLIST = {
+	RobloxGui = true,
+	TopBarApp = true,
+	Chat = true,
+	BubbleChat = true,
+	PlayerList = true,
+	PurchasePrompt = true,
+	CoreScriptLocalization = true,
+	RobloxPromptGui = true,
+	ThemeProvider = true,
+	DevConsoleMaster = true,
+	GauStudioAllInOneV4Gui = true,
+}
+
+local CAPTURED = {
+	TEXTS = {},
+	IMAGES = {},
+	IDS = {},
+	DISCORD = {},
+	URLS = {},
+	CLIPBOARD = {},
+}
+
+local SEEN = {
+	TEXTS = {},
+	IMAGES = {},
+	IDS = {},
+	DISCORD = {},
+	URLS = {},
+	CLIPBOARD = {},
+	SOURCES = {},
+}
+
+local IMAGE_INDEX_BY_VAL = {}
+local TEXT_INDEX_BY_VAL = {}
+local onStateUpdated = nil
+local onDataBatchAdded = nil
+local onDiscordCaptured = nil
+
+local function isSelfContent(str)
+	if type(str) ~= "string" then
+		return false
+	end
+	return string.find(str, SELF_SIGNATURE, 1, true) ~= nil
+		or (string.find(str, "GauStudioAllInOneV4Gui", 1, true) ~= nil and string.find(str, "AUTO_STOP_SECONDS", 1, true) ~= nil)
+end
+
+local function isOwnStudioDescendant(inst)
+	local curr = inst
+	while curr do
+		if curr.Name == "GauStudioAllInOneV4Gui" or SYSTEM_GUI_BLACKLIST[curr.Name] then
+			return true
+		end
+		curr = curr.Parent
+	end
+	return false
+end
+
+local function totalCapturedCount()
+	return #CAPTURED.TEXTS + #CAPTURED.IMAGES + #CAPTURED.IDS + #CAPTURED.DISCORD + #CAPTURED.URLS + #CAPTURED.CLIPBOARD
+end
+
+local batchNotifyScheduled = false
+local function notifyUiChanged(immediate)
+	if immediate then
+		batchNotifyScheduled = false
+		if type(onStateUpdated) == "function" then
+			pcall(onStateUpdated, totalCapturedCount(), scanActive, anyScriptExecuted)
+		end
+		if type(onDataBatchAdded) == "function" then
+			pcall(onDataBatchAdded)
+		end
+		return
+	end
+	if not scanActive or manualPaused then
+		return
+	end
+	if batchNotifyScheduled then
+		return
+	end
+	batchNotifyScheduled = true
+	task.delay(0.16, function()
+		batchNotifyScheduled = false
+		if not scanActive or manualPaused then
+			return
+		end
+		if type(onStateUpdated) == "function" then
+			pcall(onStateUpdated, totalCapturedCount(), scanActive, anyScriptExecuted)
+		end
+		if type(onDataBatchAdded) == "function" then
+			pcall(onDataBatchAdded)
+		end
+	end)
+end
+
+local function snapshotCurrentContainer(root)
+	if not root then return end
+	pcall(function()
+		for _, child in ipairs(root:GetChildren()) do
+			existingGuis[child] = true
+		end
+	end)
+end
+
+local function snapshotAllExistingContainers()
+	existingGuis = setmetatable({}, { __mode = "k" })
+	if gethui then
+		pcall(function() snapshotCurrentContainer(gethui()) end)
+	end
+	snapshotCurrentContainer(CoreGui)
+	if not PlayerGui and LocalPlayer then
+		PlayerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	end
+	if PlayerGui then
+		snapshotCurrentContainer(PlayerGui)
+	end
+end
+
+local function stopScanningImmediately(isManualPause)
+	scanSessionId = scanSessionId + 1
+	scanActive = false
+	batchNotifyScheduled = false
+	if isManualPause then
+		manualPaused = true
+	end
+	notifyUiChanged(true)
+end
+
+local function resetCapturedData()
+	scanSessionId = scanSessionId + 1
+	batchNotifyScheduled = false
+	manualPaused = false
+
+	CAPTURED.TEXTS = {}
+	CAPTURED.IMAGES = {}
+	CAPTURED.IDS = {}
+	CAPTURED.DISCORD = {}
+	CAPTURED.URLS = {}
+	CAPTURED.CLIPBOARD = {}
+
+	SEEN.TEXTS = {}
+	SEEN.IMAGES = {}
+	SEEN.IDS = {}
+	SEEN.DISCORD = {}
+	SEEN.URLS = {}
+	SEEN.CLIPBOARD = {}
+	SEEN.SOURCES = {}
+	IMAGE_INDEX_BY_VAL = {}
+	TEXT_INDEX_BY_VAL = {}
+
+	OVERLAY_CONFIG.TEXT = {}
+	OVERLAY_CONFIG.IMAGES = {}
+	OVERLAY_CONFIG.IDS = {}
+	OVERLAY_CONFIG.LINKS = {}
+	OVERLAY_CONFIG.CLIPBOARD = {}
+
+	trackedTargetGuis = setmetatable({}, { __mode = "k" })
+	hookedObjects = setmetatable({}, { __mode = "k" })
+	snapshotAllExistingContainers()
+
+	anyScriptExecuted = false
+	scanActive = false
+	notifyUiChanged(true)
+end
+
+local function extractDiscordLinksFromText(str)
+	local found = {}
+	if type(str) ~= "string" or str == "" then
+		return found
+	end
+	for inv in str:gmatch("https?://discord%.gg/[%w%-_%.]+") do
+		table.insert(found, inv)
+	end
+	for inv in str:gmatch("https?://discord%.com/invite/[%w%-_%.]+") do
+		table.insert(found, inv)
+	end
+	for inv in str:gmatch("https?://discordapp%.com/invite/[%w%-_%.]+") do
+		table.insert(found, inv)
+	end
+	for shortInv in str:gmatch("discord%.gg/[%w%-_%.]+") do
+		if not shortInv:lower():find("^https?://") then
+			table.insert(found, "https://" .. shortInv)
+		else
+			table.insert(found, shortInv)
+		end
+	end
+	return found
+end
+
+local function isDynamicNoiseText(str)
+	if #str <= 1 then
+		return true
+	end
+	if str:match("^[%d%s%.,:%-/%%]+$") then
+		return true
+	end
+	local lower = str:lower()
+	if lower:match("^fps%s*:") or lower:match("^ping%s*:") or lower:match("%d+%s*ms$") then
+		return true
+	end
+	if lower:match("%d+[%.,]?%d*%s*kg") or lower:match("%d+[%.,]?%d*%s*studs") then
+		return true
+	end
+	if lower:match("^%d+[%.,]?%d*[kmb]$") or lower:match("^%d+[%.,]?%d*x$") then
+		return true
+	end
+	if str:match("^%d+:%d+$") or str:match("^%d+:%d+:%d+$") then
+		return true
+	end
+	return false
+end
+
+local function isPetOrItemCardImage(obj)
+	if not obj then
+		return false
+	end
+	local nameLower = tostring(obj.Name or ""):lower()
+	if nameLower:find("pet") or nameLower:find("item") or nameLower:find("fruit") or nameLower:find("egg") then
+		return true
+	end
+	local curr = obj.Parent
+	local depth = 0
+	while curr and depth < 4 do
+		local pName = tostring(curr.Name or ""):lower()
+		if pName:find("pet") or pName:find("inventory") or pName:find("list") or pName:find("card") then
+			return true
+		end
+		if curr:IsA("GuiObject") and not curr:IsA("ScreenGui") then
+			for _, sibling in ipairs(curr:GetChildren()) do
+				if sibling:IsA("TextLabel") and type(sibling.Text) == "string" then
+					local t = sibling.Text:lower()
+					if t:match("^%d+[%.,]?%d*[kmb]$")
+						or t:match("^%d+[%.,]?%d*x$")
+						or t:match("%d+[%.,]?%d*%s*kg")
+						or t:find("pet") then
+						return true
+					end
+				end
+			end
+		end
+		curr = curr.Parent
+		depth = depth + 1
+	end
+	return false
+end
+
+local function classifyUiTextTag(obj, txt)
+	if not obj then
+		return ""
+	end
+	local nameLower = tostring(obj.Name or ""):lower()
+	local parentNameLower = obj.Parent and tostring(obj.Parent.Name or ""):lower() or ""
+	local txtLower = tostring(txt or ""):lower()
+
+	if txtLower:find("discord") then
+		return "[LINK DISCORD]"
+	end
+
+	local curr = obj
+	local depth = 0
+	while curr and depth < 5 do
+		local n = tostring(curr.Name or ""):lower()
+		if n:find("splash") or n:find("intro") or n:find("welcome") or n:find("loading") or n:find("boot") then
+			return "[MÀN HÌNH CHÀO]"
+		end
+		curr = curr.Parent
+		depth = depth + 1
+	end
+
+	if nameLower:find("title") or nameLower:find("header") or nameLower:find("hub") or parentNameLower:find("top") or parentNameLower:find("header") or txtLower:find("hub") then
+		return "[TIÊU ĐỀ]"
+	end
+	if obj:IsA("TextButton") then
+		return "[NÚT BẤM]"
+	end
+	return ""
+end
+
+local function classifyUiImageTag(obj)
+	if not obj then
+		return "[ẢNH UI]"
+	end
+	local nameLower = tostring(obj.Name or ""):lower()
+	local parentNameLower = obj.Parent and tostring(obj.Parent.Name or ""):lower() or ""
+	local absSize = Vector2.new(0, 0)
+	pcall(function()
+		absSize = obj.AbsoluteSize
+	end)
+
+	if obj:IsA("ImageButton") then
+		if nameLower:find("open")
+			or nameLower:find("toggle")
+			or nameLower:find("menu")
+			or nameLower:find("hub")
+			or nameLower:find("mini")
+			or nameLower:find("float")
+			or parentNameLower:find("open")
+			or parentNameLower:find("toggle")
+			or parentNameLower:find("mini")
+			or (absSize.X > 0 and absSize.X <= 95 and absSize.Y > 0 and absSize.Y <= 95 and obj.Parent and obj.Parent:IsA("ScreenGui")) then
+			return "[NÚT MỞ MENU]"
+		end
+	end
+
+	local curr = obj
+	local depth = 0
+	while curr and depth < 5 do
+		local n = tostring(curr.Name or ""):lower()
+		if n:find("splash") or n:find("intro") or n:find("welcome") or n:find("loading") or n:find("boot") or n:find("banner") then
+			return "[MÀN HÌNH CHÀO]"
+		end
+		curr = curr.Parent
+		depth = depth + 1
+	end
+
+	if absSize.X >= 280 and absSize.Y >= 150 then
+		return "[MÀN HÌNH CHÀO]"
+	end
+	if nameLower:find("logo") or nameLower:find("avatar") or nameLower:find("title") or parentNameLower:find("top") or parentNameLower:find("header") then
+		return "[LOGO UI]"
+	end
+	return "[ẢNH UI]"
+end
+
+local function addUniqueItem(category, value, roleTag)
+	if manualPaused or not (anyScriptExecuted and scanActive) or type(value) ~= "string" then
+		return
+	end
+	local trimmed = value:gsub("^%s+", ""):gsub("%s+$", "")
+	if trimmed == "" or #trimmed > 400 or isSelfContent(trimmed) then
+		return
+	end
+	if category == "TEXTS" and isDynamicNoiseText(trimmed) then
+		return
+	end
+
+	local discLinks = extractDiscordLinksFromText(trimmed)
+	if #discLinks > 0 then
+		for _, dUrl in ipairs(discLinks) do
+			if not SEEN.DISCORD[dUrl] then
+				SEEN.DISCORD[dUrl] = true
+				table.insert(CAPTURED.DISCORD, { value = dUrl, tag = "[LINK DISCORD]" })
+				if type(onDiscordCaptured) == "function" then
+					pcall(onDiscordCaptured, dUrl)
+				end
+			end
+		end
+	end
+
+	if category == "TEXTS" then
+		local existingIdx = TEXT_INDEX_BY_VAL[trimmed]
+		if existingIdx then
+			if CAPTURED.TEXTS[existingIdx].tag == "" and roleTag ~= "" then
+				CAPTURED.TEXTS[existingIdx].tag = roleTag
+			end
+			return
+		end
+		SEEN.TEXTS[trimmed] = true
+		table.insert(CAPTURED.TEXTS, { value = trimmed, tag = roleTag or "" })
+		TEXT_INDEX_BY_VAL[trimmed] = #CAPTURED.TEXTS
+		notifyUiChanged(false)
+		return
+	end
+
+	if SEEN[category][trimmed] then
+		return
+	end
+	SEEN[category][trimmed] = true
+	table.insert(CAPTURED[category], { value = trimmed, tag = roleTag or "" })
+	if category == "DISCORD" and type(onDiscordCaptured) == "function" then
+		pcall(onDiscordCaptured, trimmed)
+	end
+	notifyUiChanged(false)
+end
+
+local function addUiImageWithTag(rawImg, uiTag)
+	if manualPaused or not (anyScriptExecuted and scanActive) or type(rawImg) ~= "string" then
+		return
+	end
+	local trimmed = rawImg:gsub("^%s+", ""):gsub("%s+$", "")
+	if trimmed == "" or #trimmed > 300 or isSelfContent(trimmed) then
+		return
+	end
+
+	local existingIdx = IMAGE_INDEX_BY_VAL[trimmed]
+	if existingIdx then
+		if CAPTURED.IMAGES[existingIdx].tag == "[ẢNH UI]" and uiTag ~= "[ẢNH UI]" then
+			CAPTURED.IMAGES[existingIdx].tag = uiTag
+		end
+		return
+	end
+
+	SEEN.IMAGES[trimmed] = true
+	table.insert(CAPTURED.IMAGES, { value = trimmed, tag = uiTag or "[ẢNH UI]" })
+	IMAGE_INDEX_BY_VAL[trimmed] = #CAPTURED.IMAGES
+
+	local idNum = trimmed:match("(%d+)")
+	if idNum and #idNum >= 5 and not SEEN.IDS[idNum] then
+		SEEN.IDS[idNum] = true
+		table.insert(CAPTURED.IDS, { value = idNum, tag = uiTag or "[ẢNH UI]" })
+	end
+	notifyUiChanged(false)
+end
+
+-- =====================================================================
+-- 3. ÁP DỤNG LỚP PHỦ THAY THẾ
+-- =====================================================================
+local function applyStringOverlay(rawStr)
+	if not ENABLE_CUSTOM_OVERLAY or type(rawStr) ~= "string" or rawStr == "" then
+		return rawStr
+	end
+	return OVERLAY_CONFIG.TEXT[rawStr] or OVERLAY_CONFIG.IDS[rawStr] or OVERLAY_CONFIG.LINKS[rawStr] or rawStr
+end
+
+local function applyImageOverlay(rawImg)
+	if not ENABLE_CUSTOM_OVERLAY or type(rawImg) ~= "string" or rawImg == "" then
+		return rawImg
+	end
+	local direct = OVERLAY_CONFIG.IMAGES[rawImg] or OVERLAY_CONFIG.IDS[rawImg]
+	if direct ~= nil then
+		return tostring(direct)
+	end
+	local digits = rawImg:match("(%d+)")
+	if digits then
+		local rep = OVERLAY_CONFIG.IMAGES[digits] or OVERLAY_CONFIG.IDS[digits]
+		if rep ~= nil then
+			rep = tostring(rep)
+			return rep:match("^rbx") and rep or ("rbxassetid://" .. rep)
+		end
+	end
+	return rawImg
+end
+
+local function applyClipboardOverlay(rawClip)
+	if not ENABLE_CUSTOM_OVERLAY or type(rawClip) ~= "string" or rawClip == "" then
+		return rawClip
+	end
+	return OVERLAY_CONFIG.CLIPBOARD[rawClip] or OVERLAY_CONFIG.IDS[rawClip] or OVERLAY_CONFIG.LINKS[rawClip] or rawClip
+end
+
+-- =====================================================================
+-- 4. THEO DÕI SCREENGUI MỚI & QUÉT THEO LÔ (CÔ LẬP CHẶT MENU/GAME)
+-- =====================================================================
+local function isTrackedTargetDescendant(inst)
+	if not inst or isOwnStudioDescendant(inst) then
+		return false
+	end
+	local curr = inst
+	while curr do
+		if SYSTEM_GUI_BLACKLIST[curr.Name] then return false end
+		if trackedTargetGuis[curr] then return true end
+		curr = curr.Parent
+	end
+	return false
+end
+
+local function inspectTargetGuiObject(obj)
+	if not obj or not isTrackedTargetDescendant(obj) then
+		return
+	end
+
+	if obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") then
+		local txt = obj.Text
+		if type(txt) == "string" and txt ~= "" then
+			if scanActive and not manualPaused then
+				local discList = extractDiscordLinksFromText(txt)
+				if #discList > 0 then
+					for _, dLink in ipairs(discList) do
+						addUniqueItem("DISCORD", dLink, "[LINK DISCORD]")
+					end
+				elseif txt:match("^https?://") then
+					addUniqueItem("URLS", txt, "[LINK]")
+				else
+					addUniqueItem("TEXTS", txt, classifyUiTextTag(obj, txt))
+				end
+			end
+			if ENABLE_CUSTOM_OVERLAY then
+				local rep = applyStringOverlay(txt)
+				if rep ~= txt then obj.Text = rep end
+			end
+		end
+
+		if not hookedObjects[obj] then
+			hookedObjects[obj] = true
+			obj:GetPropertyChangedSignal("Text"):Connect(function()
+				local newTxt = obj.Text
+				if type(newTxt) ~= "string" or newTxt == "" then return end
+				if scanActive and not manualPaused then
+					local discList = extractDiscordLinksFromText(newTxt)
+					if #discList > 0 then
+						for _, dLink in ipairs(discList) do
+							addUniqueItem("DISCORD", dLink, "[LINK DISCORD]")
+						end
+					elseif newTxt:match("^https?://") then
+						addUniqueItem("URLS", newTxt, "[LINK]")
+					else
+						addUniqueItem("TEXTS", newTxt, classifyUiTextTag(obj, newTxt))
+					end
+				end
+				if ENABLE_CUSTOM_OVERLAY then
+					local rep = applyStringOverlay(newTxt)
+					if rep ~= newTxt then obj.Text = rep end
+				end
+			end)
+		end
+	elseif obj:IsA("ImageLabel") or obj:IsA("ImageButton") then
+		if isPetOrItemCardImage(obj) then return end
+
+		local img = obj.Image
+		if type(img) == "string" and img ~= "" then
+			if scanActive and not manualPaused then
+				addUiImageWithTag(img, classifyUiImageTag(obj))
+			end
+			if ENABLE_CUSTOM_OVERLAY then
+				local rep = applyImageOverlay(img)
+				if rep ~= img then obj.Image = rep end
+			end
+		end
+
+		if not hookedObjects[obj] then
+			hookedObjects[obj] = true
+			obj:GetPropertyChangedSignal("Image"):Connect(function()
+				if isPetOrItemCardImage(obj) then return end
+				local newImg = obj.Image
+				if type(newImg) == "string" and newImg ~= "" then
+					if scanActive and not manualPaused then
+						addUiImageWithTag(newImg, classifyUiImageTag(obj))
+					end
+					if ENABLE_CUSTOM_OVERLAY then
+						local rep = applyImageOverlay(newImg)
+						if rep ~= newImg then obj.Image = rep end
+					end
+				end
+			end)
+		end
+	end
+end
+
+local function registerNewTargetScreenGui(gui, sessionAtStart)
+	if not gui or isOwnStudioDescendant(gui) or existingGuis[gui] or not gui:IsA("ScreenGui") then
+		return
+	end
+	trackedTargetGuis[gui] = true
+	task.spawn(function()
+		local ok, descendants = pcall(function()
+			return gui:GetDescendants()
+		end)
+		if ok and type(descendants) == "table" then
+			for idx, desc in ipairs(descendants) do
+				if manualPaused or not scanActive or sessionAtStart ~= scanSessionId then
+					break
+				end
+				inspectTargetGuiObject(desc)
+				if idx % 120 == 0 then
+					task.wait()
+				end
+			end
+		end
+		pcall(function()
+			gui.DescendantAdded:Connect(function(desc)
+				if (scanActive and not manualPaused) or ENABLE_CUSTOM_OVERLAY then
+					task.defer(inspectTargetGuiObject, desc)
+				end
+			end)
+		end)
+	end)
+end
+
+local function startScanSessionForScript(forceRestart, fromUserAction)
+	if manualPaused and not fromUserAction then
+		return
+	end
+	if fromUserAction then
+		manualPaused = false
+	end
+	if forceRestart or not (anyScriptExecuted and scanActive) then
+		anyScriptExecuted = true
+		scanActive = true
+		scanSessionId = scanSessionId + 1
+		local currentSession = scanSessionId
+		notifyUiChanged(true)
+
+		task.delay(AUTO_STOP_SECONDS, function()
+			if scanSessionId == currentSession and scanActive then
+				scanActive = false
+				notifyUiChanged(true)
+			end
+		end)
+	end
+end
+
+local function rescanAllNewScreenGuisNow(fromUserAction)
+	startScanSessionForScript(true, fromUserAction)
+	local currentSession = scanSessionId
+	local containers = {}
+	if gethui then
+		pcall(function() table.insert(containers, gethui()) end)
+	end
+	table.insert(containers, CoreGui)
+	if not PlayerGui and LocalPlayer then
+		PlayerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	end
+	if PlayerGui then
+		table.insert(containers, PlayerGui)
+	end
+
+	for _, root in ipairs(containers) do
+		if not scanActive or manualPaused or currentSession ~= scanSessionId then
+			break
+		end
+		pcall(function()
+			for _, child in ipairs(root:GetChildren()) do
+				if child:IsA("ScreenGui") and not isOwnStudioDescendant(child) and not existingGuis[child] then
+					registerNewTargetScreenGui(child, currentSession)
+				end
+			end
+		end)
+	end
+end
+
+local function attachRootContainer(root)
+	if not root then return end
+	snapshotCurrentContainer(root)
+	pcall(function()
+		root.ChildAdded:Connect(function(child)
+			if isOwnStudioDescendant(child) then
+				return
+			end
+			if manualPaused then
+				return
+			end
+			if anyScriptExecuted and scanActive and child:IsA("ScreenGui") and not existingGuis[child] then
+				task.defer(registerNewTargetScreenGui, child, scanSessionId)
+			else
+				existingGuis[child] = true
+			end
+		end)
+	end)
+end
+
+local function scanFetchedText(rawStr)
+	if manualPaused or not (anyScriptExecuted and scanActive) or type(rawStr) ~= "string" or #rawStr == 0 or isSelfContent(rawStr) then
+		return
+	end
+	local sig = tostring(#rawStr) .. ":" .. rawStr:sub(1, 60) .. ":" .. rawStr:sub(-60)
+	if SEEN.SOURCES[sig] then return end
+	SEEN.SOURCES[sig] = true
+
+	for _, dUrl in ipairs(extractDiscordLinksFromText(rawStr)) do
+		addUniqueItem("DISCORD", dUrl, "[LINK DISCORD]")
+	end
+	for subUrl in rawStr:gmatch("https?://[%w%.%-_~:/%?#@!$&'%(%)%*%+,;=%%]+") do
+		if subUrl:lower():find("discord", 1, true) then
+			addUniqueItem("DISCORD", subUrl, "[LINK DISCORD]")
+		else
+			addUniqueItem("URLS", subUrl, "[LINK]")
+		end
+	end
+	for clipStr in rawStr:gmatch('setclipboard%s*%(%s*["\']([^"\'\r\n]+)["\']%s*%)') do
+		addUniqueItem("CLIPBOARD", clipStr, "[NÚT COPY]")
+	end
+end
+
+if gethui then pcall(function() attachRootContainer(gethui()) end) end
+attachRootContainer(CoreGui)
+if not PlayerGui and LocalPlayer then PlayerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui") end
+if PlayerGui then attachRootContainer(PlayerGui) end
+
+-- =====================================================================
+-- 5. HOOK HTTPGET & SETCLIPBOARD (BẮT LINK DISCORD & TỰ ĐỘNG QUÉT SCRIPT)
+-- =====================================================================
+if hookfunction then
+	if game.HttpGet then
+		pcall(function()
+			local oldHttpGet
+			oldHttpGet = hookfunction(game.HttpGet, function(self, url, ...)
+				local urlStr = type(url) == "string" and url or ""
+				if urlStr ~= "" and not isSelfContent(urlStr) and not manualPaused then
+					startScanSessionForScript(true, false)
+				end
+				local res = oldHttpGet(self, url, ...)
+				if not manualPaused and anyScriptExecuted and scanActive and urlStr ~= "" and not isSelfContent(urlStr) then
+					for _, dUrl in ipairs(extractDiscordLinksFromText(urlStr)) do
+						addUniqueItem("DISCORD", dUrl, "[LINK DISCORD]")
+					end
+					if urlStr:lower():find("discord") then
+						addUniqueItem("DISCORD", urlStr, "[LINK DISCORD]")
+					else
+						addUniqueItem("URLS", urlStr, "[LINK]")
+					end
+				end
+				if not manualPaused and anyScriptExecuted and scanActive and type(res) == "string" and #res > 0 and not isSelfContent(res) then
+					scanFetchedText(res)
+				end
+				return res
+			end)
+		end)
+	end
+
+	local clipTarget = setclipboard or toclipboard
+	if type(clipTarget) == "function" then
+		pcall(function()
+			local oldClip
+			oldClip = hookfunction(clipTarget, function(text, ...)
+				if type(text) == "string" and text ~= "" and not isSelfContent(text) then
+					if not manualPaused and anyScriptExecuted and scanActive then
+						for _, dUrl in ipairs(extractDiscordLinksFromText(text)) do
+							addUniqueItem("DISCORD", dUrl, "[LINK DISCORD]")
+						end
+						addUniqueItem("CLIPBOARD", text, "[NÚT COPY]")
+					end
+					if ENABLE_CUSTOM_OVERLAY then
+						text = applyClipboardOverlay(text)
+					end
+				end
+				return oldClip(text, ...)
+			end)
+		end)
+	end
+end
+
+-- =====================================================================
+-- 6. TẠO CODE LUA ĐẦY ĐỦ 100% & CHẠY LOADSTRING ĐA SCRIPT
+-- =====================================================================
+local function escapeLuaStr(s)
+	return tostring(s or ""):gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\r", ""):gsub("\n", "\\n")
+end
+
+local function formatEasyEntries(list, mapTable)
+	local out = {}
+	for _, item in ipairs(list) do
+		local origVal = tostring(item.value or "")
+		local chosen = (mapTable and mapTable[origVal] and mapTable[origVal] ~= "") and tostring(mapTable[origVal]) or origVal
+		local tag = (item.tag and item.tag ~= "") and (" -- " .. tostring(item.tag)) or ""
+		table.insert(out, string.format('\t\t["%s"] = "%s",%s', escapeLuaStr(origVal), escapeLuaStr(chosen), tag))
+	end
+	return table.concat(out, "\n")
+end
+
+local function buildEasyRunnableScript()
+	local textBlock = formatEasyEntries(CAPTURED.TEXTS, OVERLAY_CONFIG.TEXT)
+	local imageBlock = formatEasyEntries(CAPTURED.IMAGES, OVERLAY_CONFIG.IMAGES)
+	local idBlock = formatEasyEntries(CAPTURED.IDS, OVERLAY_CONFIG.IDS)
+	local linkEntries = {}
+	for _, item in ipairs(CAPTURED.DISCORD) do table.insert(linkEntries, item) end
+	for _, item in ipairs(CAPTURED.URLS) do table.insert(linkEntries, item) end
+	local linkBlock = formatEasyEntries(linkEntries, OVERLAY_CONFIG.LINKS)
+	local clipBlock = formatEasyEntries(CAPTURED.CLIPBOARD, OVERLAY_CONFIG.CLIPBOARD)
+
+	return table.concat({
+		"--[[ OVERLAY SCRIPT | GAU MODS " .. STUDIO_VERSION_TAG .. " ]]",
+		"-- Chạm vào dòng cấu hình để đổi chữ/ID/Link Discord, rồi bấm Chạy Code!",
+		"",
+		"local Players = game:GetService(\"Players\")",
+		"local CoreGui = game:GetService(\"CoreGui\")",
+		"local LocalPlayer = Players.LocalPlayer",
+		"local PlayerGui = LocalPlayer and LocalPlayer:FindFirstChildOfClass(\"PlayerGui\")",
+		"",
+		"local ENABLE_CUSTOM_OVERLAY = true",
+		"",
+		"local OVERLAY_CONFIG = {",
+		"\tTEXT = {",
+		textBlock ~= "" and textBlock or '\t\t-- ["Chữ cũ"] = "Chữ mới",',
+		"\t},",
+		"\tIMAGES = {",
+		imageBlock ~= "" and imageBlock or '\t\t-- ["rbxassetid://123456"] = "rbxassetid://654321", -- [NÚT MỞ MENU]',
+		"\t},",
+		"\tIDS = {",
+		idBlock ~= "" and idBlock or '\t\t-- ["123456"] = "654321", -- [NÚT MỞ MENU]',
+		"\t},",
+		"\tLINKS = {",
+		linkBlock ~= "" and linkBlock or '\t\t-- ["https://discord.gg/cu"] = "https://discord.gg/moi", -- [LINK DISCORD]',
+		"\t},",
+		"\tCLIPBOARD = {",
+		clipBlock ~= "" and clipBlock or '\t\t-- ["Nội dung cũ"] = "Nội dung mới",',
+		"\t},",
+		"}",
+		"",
+		"local function mapText(s)",
+		"\tif not ENABLE_CUSTOM_OVERLAY or type(s) ~= \"string\" or s == \"\" then return s end",
+		"\treturn OVERLAY_CONFIG.TEXT[s] or OVERLAY_CONFIG.IDS[s] or OVERLAY_CONFIG.LINKS[s] or s",
+		"end",
+		"",
+		"local function mapImage(img)",
+		"\tif not ENABLE_CUSTOM_OVERLAY or type(img) ~= \"string\" or img == \"\" then return img end",
+		"\tlocal direct = OVERLAY_CONFIG.IMAGES[img] or OVERLAY_CONFIG.IDS[img]",
+		"\tif direct ~= nil then return tostring(direct) end",
+		"\tlocal digits = img:match(\"(%d+)\")",
+		"\tif digits then",
+		"\t\tlocal rep = OVERLAY_CONFIG.IMAGES[digits] or OVERLAY_CONFIG.IDS[digits]",
+		"\t\tif rep ~= nil then",
+		"\t\t\trep = tostring(rep)",
+		"\t\t\treturn rep:match(\"^rbx\") and rep or (\"rbxassetid://\" .. rep)",
+		"\t\tend",
+		"\tend",
+		"\treturn img",
+		"end",
+		"",
+		"local function mapClipboard(txt)",
+		"\tif not ENABLE_CUSTOM_OVERLAY or type(txt) ~= \"string\" or txt == \"\" then return txt end",
+		"\treturn OVERLAY_CONFIG.CLIPBOARD[txt] or OVERLAY_CONFIG.IDS[txt] or OVERLAY_CONFIG.LINKS[txt] or txt",
+		"end",
+		"",
+		"local function patchGuiOnce(root)",
+		"\tif not root then return end",
+		"\tpcall(function()",
+		"\t\tfor _, obj in ipairs(root:GetDescendants()) do",
+		"\t\t\tif obj:IsA(\"TextLabel\") or obj:IsA(\"TextButton\") or obj:IsA(\"TextBox\") then",
+		"\t\t\t\tlocal m = mapText(obj.Text)",
+		"\t\t\t\tif m ~= obj.Text then obj.Text = m end",
+		"\t\t\telseif obj:IsA(\"ImageLabel\") or obj:IsA(\"ImageButton\") then",
+		"\t\t\t\tlocal m = mapImage(obj.Image)",
+		"\t\t\t\tif m ~= obj.Image then obj.Image = m end",
+		"\t\t\tend",
+		"\t\tend",
+		"\tend)",
+		"end",
+		"",
+		"local function attachLightWatcher(root)",
+		"\tif not root then return end",
+		"\tpatchGuiOnce(root)",
+		"\tpcall(function()",
+		"\t\troot.DescendantAdded:Connect(function(obj)",
+		"\t\t\tif obj:IsA(\"TextLabel\") or obj:IsA(\"TextButton\") or obj:IsA(\"TextBox\") then",
+		"\t\t\t\tlocal m = mapText(obj.Text)",
+		"\t\t\t\tif m ~= obj.Text then obj.Text = m end",
+		"\t\t\telseif obj:IsA(\"ImageLabel\") or obj:IsA(\"ImageButton\") then",
+		"\t\t\t\tlocal m = mapImage(obj.Image)",
+		"\t\t\t\tif m ~= obj.Image then obj.Image = m end",
+		"\t\t\tend",
+		"\t\tend)",
+		"\tend)",
+		"end",
+		"",
+		"if gethui then pcall(function() attachLightWatcher(gethui()) end) end",
+		"attachLightWatcher(CoreGui)",
+		"if not PlayerGui and LocalPlayer then PlayerGui = LocalPlayer:FindFirstChildOfClass(\"PlayerGui\") end",
+		"if PlayerGui then attachLightWatcher(PlayerGui) end",
+		"",
+		"local clipFn = setclipboard or toclipboard",
+		"if hookfunction and type(clipFn) == \"function\" then",
+		"\tpcall(function()",
+		"\t\tlocal oldClip",
+		"\t\toldClip = hookfunction(clipFn, function(txt, ...)",
+		"\t\t\tif type(txt) == \"string\" then txt = mapClipboard(txt) end",
+		"\t\t\treturn oldClip(txt, ...)",
+		"\t\tend)",
+		"\tend)",
+		"end",
+	}, "\n")
+end
+
+local function executeEditedCodeDirectly(codeText)
+	if type(codeText) ~= "string" or codeText:gsub("%s+", "") == "" then
+		return false, "Đoạn code đang trống!"
+	end
+	local loader = loadstring or load
+	if type(loader) ~= "function" then
+		return false, "Executor không hỗ trợ loadstring!"
+	end
+	local fn, compileErr = loader(codeText)
+	if not fn then
+		return false, "Lỗi cú pháp Lua: " .. tostring(compileErr)
+	end
+	task.spawn(function()
+		local ok, runErr = pcall(fn)
+		if not ok then
+			warn("[GAU STUDIO VIP RUN ERROR]: " .. tostring(runErr))
+		end
+	end)
+	return true, "⚡ Đã chạy (Execute) đoạn code thành công!"
+end
+
+local function executeExternalScriptInput(rawInput, autoScanNewScript)
+	local trimmed = tostring(rawInput or ""):gsub("^%s+", ""):gsub("%s+$", "")
+	if trimmed == "" then
+		return false, "Nhập URL hoặc đoạn loadstring/Lua script trước!"
+	end
+
+	local finalCode = trimmed
+	if trimmed:match("^https?://") then
+		finalCode = string.format('loadstring(game:HttpGet("%s", true))()', trimmed:gsub('"', '\\"'))
+	end
+
+	if autoScanNewScript then
+		manualPaused = false
+		anyScriptExecuted = true
+		scanActive = true
+		scanSessionId = scanSessionId + 1
+		local currentSession = scanSessionId
+		notifyUiChanged(true)
+
+		task.delay(AUTO_STOP_SECONDS, function()
+			if scanSessionId == currentSession and scanActive then
+				scanActive = false
+				notifyUiChanged(true)
+			end
+		end)
+	end
+
+	local loader = loadstring or load
+	if type(loader) ~= "function" then
+		return false, "Executor không hỗ trợ loadstring!"
+	end
+
+	local fn, compileErr = loader(finalCode)
+	if not fn then
+		return false, "Lỗi cú pháp script: " .. tostring(compileErr)
+	end
+
+	task.spawn(function()
+		local ok, runErr = pcall(fn)
+		if not ok then
+			warn("[GAU STUDIO MULTI-LOADSTRING ERR]: " .. tostring(runErr))
+		end
+		task.wait(0.8)
+		if not manualPaused and scanActive then
+			rescanAllNewScreenGuisNow(false)
+		end
+	end)
+
+	return true, "🚀 Đã Loadstring script & tự động quét dữ liệu mới!"
+end
+
+-- =====================================================================
+-- 7. GIAO DIỆN ALL-IN-ONE V4.2 VIP (NÚT ĐẸP CHUẨN XỊN + DISCORD + LOADSTRING)
+-- =====================================================================
+local function normalizeAssetId(idVal)
+	local str = tostring(idVal or ""):gsub("^%s+", ""):gsub("%s+$", "")
+	if str == "" then
+		return "rbxassetid://84033903679356"
+	end
+	if str:match("^rbx") or str:match("^https?://") then
+		return str
+	end
+	local digits = str:match("(%d+)")
+	return digits and ("rbxassetid://" .. digits) or ("rbxassetid://" .. str)
+end
+
+local function escapeRichText(s)
+	return tostring(s or ""):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
+end
+
+local function buildExactWordHighlightedRichLine(lineText, queryLower, isCurrentMatchLine)
+	local raw = tostring(lineText or "")
+	if queryLower == "" then
+		return escapeRichText(raw)
+	end
+
+	local lowerRaw = raw:lower()
+	local out = {}
+	local cursor = 1
+	local highlightColor = isCurrentMatchLine and "#FFE633" or "#F2C94C"
+
+	while cursor <= #raw do
+		local sPos, ePos = lowerRaw:find(queryLower, cursor, true)
+		if not sPos then
+			table.insert(out, escapeRichText(raw:sub(cursor)))
+			break
+		end
+		if sPos > cursor then
+			table.insert(out, escapeRichText(raw:sub(cursor, sPos - 1)))
+		end
+		local matchedWord = escapeRichText(raw:sub(sPos, ePos))
+		table.insert(
+			out,
+			string.format('<font color="%s"><b>[%s]</b></font>', highlightColor, matchedWord)
+		)
+		cursor = ePos + 1
+	end
+
+	return table.concat(out)
+end
+
+local function addVipGradient(parent, colorA, colorB, rotation)
+	local grad = Instance.new("UIGradient")
+	grad.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, colorA),
+		ColorSequenceKeypoint.new(1, colorB),
+	})
+	grad.Rotation = rotation or 0
+	grad.Parent = parent
+	return grad
+end
+
+local function stylePrettyButton(btn, bgCol, strokeCol, textCol, gradTop, gradBot)
+	btn.BackgroundColor3 = bgCol
+	btn.TextColor3 = textCol or Color3.fromRGB(248, 250, 255)
+	btn.BorderSizePixel = 0
+	btn.AutoButtonColor = true
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+	local st = Instance.new("UIStroke", btn)
+	st.Color = strokeCol or Color3.fromRGB(255, 255, 255)
+	st.Transparency = 0.72
+	st.Thickness = 1
+	st.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	if gradTop and gradBot then
+		addVipGradient(btn, gradTop, gradBot, 90)
+	end
+end
+
+local function createAllInOneStudioUI()
+	local parentGui = (gethui and gethui()) or CoreGui
+	pcall(function()
+		local old = parentGui:FindFirstChild("GauStudioAllInOneV4Gui")
+		if old then old:Destroy() end
+	end)
+
+	local sg = Instance.new("ScreenGui")
+	sg.Name = "GauStudioAllInOneV4Gui"
+	sg.ResetOnSpawn = false
+	sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+	local placed = pcall(function() sg.Parent = parentGui end)
+	if not placed or not sg.Parent then
+		if not PlayerGui and LocalPlayer then
+			PlayerGui = LocalPlayer:WaitForChild("PlayerGui", 5)
+		end
+		if PlayerGui then sg.Parent = PlayerGui end
+	end
+
+	local function playButtonClickSound()
+		pcall(function()
+			local sfx = Instance.new("Sound")
+			sfx.SoundId = BUTTON_CLICK_SOUND_ID
+			sfx.Volume = 0.85
+			sfx.Parent = SoundService
+			sfx:Play()
+			sfx.Ended:Connect(function()
+				pcall(function() sfx:Destroy() end)
+			end)
+			task.delay(2.5, function()
+				if sfx and sfx.Parent then
+					pcall(function() sfx:Destroy() end)
+				end
+			end)
+		end)
+	end
+
+	local function attachClickSoundToAllButtons(container)
+		if not container then return end
+		local connected = setmetatable({}, { __mode = "k" })
+		local function bindBtn(obj)
+			if (obj:IsA("TextButton") or obj:IsA("ImageButton")) and not connected[obj] then
+				connected[obj] = true
+				obj.MouseButton1Click:Connect(playButtonClickSound)
+			end
+		end
+		for _, desc in ipairs(container:GetDescendants()) do
+			bindBtn(desc)
+		end
+		container.DescendantAdded:Connect(bindBtn)
+	end
+
+	-- =================================================================
+	-- NÚT TRÒN MỞ MENU DUY NHẤT
+	-- =================================================================
+	local circleBtn = Instance.new("ImageButton")
+	circleBtn.Name = "CircleMenuToggleBtn"
+	circleBtn.Size = UDim2.fromOffset(TOGGLE_CIRCLE_SIZE, TOGGLE_CIRCLE_SIZE)
+	circleBtn.Position = UDim2.new(0.02, 0, 0.44, 0)
+	circleBtn.BackgroundColor3 = Color3.fromRGB(18, 22, 34)
+	circleBtn.Image = normalizeAssetId(TOGGLE_CIRCLE_IMAGE_ID)
+	circleBtn.ScaleType = Enum.ScaleType.Crop
+	circleBtn.BorderSizePixel = 0
+	circleBtn.Active = true
+	circleBtn.ZIndex = 12
+	circleBtn.Parent = sg
+	Instance.new("UICorner", circleBtn).CornerRadius = UDim.new(1, 0)
+
+	local circleStroke = Instance.new("UIStroke", circleBtn)
+	circleStroke.Color = Color3.fromRGB(255, 200, 55)
+	circleStroke.Thickness = 2.4
+
+	local badgeLbl = Instance.new("TextLabel")
+	badgeLbl.Name = "CountBadge"
+	badgeLbl.Size = UDim2.fromOffset(28, 17)
+	badgeLbl.Position = UDim2.new(1, -20, 0, -5)
+	badgeLbl.BackgroundColor3 = Color3.fromRGB(235, 55, 75)
+	badgeLbl.TextColor3 = Color3.fromRGB(255, 255, 255)
+	badgeLbl.Font = Enum.Font.GothamBold
+	badgeLbl.TextSize = 10
+	badgeLbl.Text = "0"
+	badgeLbl.BorderSizePixel = 0
+	badgeLbl.ZIndex = 13
+	badgeLbl.Parent = circleBtn
+	Instance.new("UICorner", badgeLbl).CornerRadius = UDim.new(1, 0)
+	local badgeStroke = Instance.new("UIStroke", badgeLbl)
+	badgeStroke.Color = Color3.fromRGB(255, 225, 130)
+	badgeStroke.Thickness = 1
+
+	-- =================================================================
+	-- CỬA SỔ CHÍNH ALL-IN-ONE V4.2 VIP
+	-- =================================================================
+	local STUDIO_OPEN_POS = UDim2.new(0.025, 0, 0.045, 0)
+	local STUDIO_OPEN_SIZE = UDim2.new(0.95, 0, 0.91, 0)
+
+	local studio = Instance.new("Frame")
+	studio.Name = "AllInOneStudioModal"
+	studio.Size = STUDIO_OPEN_SIZE
+	studio.Position = STUDIO_OPEN_POS
+	studio.BackgroundColor3 = Color3.fromRGB(13, 17, 27)
+	studio.BorderSizePixel = 0
+	studio.Visible = false
+	studio.Active = true
+	studio.ClipsDescendants = true
+	studio.Parent = sg
+	Instance.new("UICorner", studio).CornerRadius = UDim.new(0, 14)
+	local studioStroke = Instance.new("UIStroke", studio)
+	studioStroke.Color = Color3.fromRGB(255, 205, 65)
+	studioStroke.Thickness = 2
+	addVipGradient(studioStroke, Color3.fromRGB(255, 205, 65), Color3.fromRGB(95, 165, 255), 35)
+
+	-- THANH CÔNG CỤ TRÊN CÙNG ĐẸP & GỌN
+	local topBar = Instance.new("Frame")
+	topBar.Name = "TopToolbar"
+	topBar.Size = UDim2.new(1, 0, 0, 44)
+	topBar.BackgroundColor3 = Color3.fromRGB(21, 27, 41)
+	topBar.BorderSizePixel = 0
+	topBar.Active = true
+	topBar.Parent = studio
+	Instance.new("UICorner", topBar).CornerRadius = UDim.new(0, 14)
+
+	local topTitle = Instance.new("TextLabel")
+	topTitle.Size = UDim2.new(0, 136, 1, 0)
+	topTitle.Position = UDim2.fromOffset(10, 0)
+	topTitle.BackgroundTransparency = 1
+	topTitle.Text = "👑 GAU • V4.2 VIP"
+	topTitle.TextColor3 = Color3.fromRGB(255, 215, 75)
+	topTitle.Font = Enum.Font.GothamBold
+	topTitle.TextSize = 11
+	topTitle.TextXAlignment = Enum.TextXAlignment.Left
+	topTitle.Parent = topBar
+
+	local btnContainer = Instance.new("Frame")
+	btnContainer.Size = UDim2.new(1, -146, 1, 0)
+	btnContainer.Position = UDim2.fromOffset(142, 0)
+	btnContainer.BackgroundTransparency = 1
+	btnContainer.Parent = topBar
+
+	local btnLayout = Instance.new("UIListLayout")
+	btnLayout.FillDirection = Enum.FillDirection.Horizontal
+	btnLayout.HorizontalAlignment = Enum.HorizontalAlignment.Right
+	btnLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+	btnLayout.Padding = UDim.new(0, 5)
+	btnLayout.Parent = btnContainer
+
+	local rightPad = Instance.new("UIPadding")
+	rightPad.PaddingRight = UDim.new(0, 8)
+	rightPad.Parent = btnContainer
+
+	local function makeTopToolBtn(name, text, width, bgCol, strokeCol, textCol, gradTop, gradBot, order)
+		local b = Instance.new("TextButton")
+		b.Name = name
+		b.Size = UDim2.fromOffset(width, 29)
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 10
+		b.Text = text
+		b.LayoutOrder = order
+		b.Parent = btnContainer
+		stylePrettyButton(b, bgCol, strokeCol, textCol, gradTop, gradBot)
+		return b
+	end
+
+	local undoBtn = makeTopToolBtn("UndoBtn", "↶", 28, Color3.fromRGB(42, 52, 74), Color3.fromRGB(130, 165, 235), nil, Color3.fromRGB(54, 68, 96), Color3.fromRGB(34, 42, 60), 1)
+	undoBtn.TextSize = 14
+	local redoBtn = makeTopToolBtn("RedoBtn", "↷", 28, Color3.fromRGB(42, 52, 74), Color3.fromRGB(130, 165, 235), nil, Color3.fromRGB(54, 68, 96), Color3.fromRGB(34, 42, 60), 2)
+	redoBtn.TextSize = 14
+
+	local runCodeBtn = makeTopToolBtn("RunCodeBtn", "▶ Chạy", 66, Color3.fromRGB(235, 118, 35), Color3.fromRGB(255, 195, 110), nil, Color3.fromRGB(252, 148, 44), Color3.fromRGB(205, 80, 22), 3)
+
+	local loadOtherBtn = makeTopToolBtn("LoadOtherScriptBtn", "⚡ LoadScript", 82, Color3.fromRGB(88, 66, 175), Color3.fromRGB(185, 160, 255), nil, Color3.fromRGB(112, 84, 212), Color3.fromRGB(68, 48, 142), 4)
+
+	local copyDiscordBtn = makeTopToolBtn("CopyDiscordBtn", "💬 Discord", 76, Color3.fromRGB(78, 98, 222), Color3.fromRGB(165, 185, 255), nil, Color3.fromRGB(98, 118, 245), Color3.fromRGB(58, 74, 185), 5)
+
+	local topCopyBtn = makeTopToolBtn("TopCopyAllBtn", "📋 Chép", 64, Color3.fromRGB(46, 128, 178), Color3.fromRGB(135, 215, 255), nil, Color3.fromRGB(58, 152, 208), Color3.fromRGB(34, 98, 142), 6)
+
+	local toggleScanBtn = makeTopToolBtn("ToggleScanBtn", "🔄 Quét", 68, Color3.fromRGB(42, 152, 98), Color3.fromRGB(135, 245, 185), nil, Color3.fromRGB(54, 182, 118), Color3.fromRGB(28, 118, 74), 7)
+
+	local resetBtn = makeTopToolBtn("ResetScanBtn", "🗑 Xóa", 56, Color3.fromRGB(192, 54, 72), Color3.fromRGB(255, 145, 160), nil, Color3.fromRGB(220, 68, 86), Color3.fromRGB(152, 36, 52), 8)
+
+	local closeBtn = makeTopToolBtn("CloseStudioBtn", "✕", 28, Color3.fromRGB(72, 44, 58), Color3.fromRGB(235, 130, 155), nil, Color3.fromRGB(92, 54, 72), Color3.fromRGB(54, 32, 44), 9)
+	closeBtn.TextSize = 12
+
+	-- =================================================================
+	-- KHU VỰC NỘI DUNG CHÍNH: CỘT TRÁI (CODE EDITOR) + CỘT PHẢI (XEM ẢNH)
+	-- =================================================================
+	local bodyArea = Instance.new("Frame")
+	bodyArea.Name = "MainSplitBody"
+	bodyArea.Size = UDim2.new(1, -16, 1, -98)
+	bodyArea.Position = UDim2.fromOffset(8, 50)
+	bodyArea.BackgroundTransparency = 1
+	bodyArea.Parent = studio
+
+	local leftPane = Instance.new("Frame")
+	leftPane.Name = "LeftEditorPane"
+	leftPane.Size = UDim2.new(0.65, -4, 1, 0)
+	leftPane.Position = UDim2.fromOffset(0, 0)
+	leftPane.BackgroundColor3 = Color3.fromRGB(18, 22, 33)
+	leftPane.BorderSizePixel = 0
+	leftPane.Parent = bodyArea
+	Instance.new("UICorner", leftPane).CornerRadius = UDim.new(0, 10)
+	local lpStroke = Instance.new("UIStroke", leftPane)
+	lpStroke.Color = Color3.fromRGB(68, 90, 132)
+	lpStroke.Thickness = 1.2
+
+	local leftHeader = Instance.new("Frame")
+	leftHeader.Size = UDim2.new(1, 0, 0, 28)
+	leftHeader.BackgroundColor3 = Color3.fromRGB(25, 31, 46)
+	leftHeader.BorderSizePixel = 0
+	leftHeader.Parent = leftPane
+	Instance.new("UICorner", leftHeader).CornerRadius = UDim.new(0, 10)
+
+	local leftHeaderLbl = Instance.new("TextLabel")
+	leftHeaderLbl.Size = UDim2.new(1, -130, 1, 0)
+	leftHeaderLbl.Position = UDim2.fromOffset(10, 0)
+	leftHeaderLbl.BackgroundTransparency = 1
+	leftHeaderLbl.Text = "📝 Code Editor (Chạm dòng có dấu = để đổi chữ)"
+	leftHeaderLbl.TextColor3 = Color3.fromRGB(195, 215, 248)
+	leftHeaderLbl.Font = Enum.Font.GothamBold
+	leftHeaderLbl.TextSize = 10
+	leftHeaderLbl.TextXAlignment = Enum.TextXAlignment.Left
+	leftHeaderLbl.Parent = leftHeader
+
+	local discordQuickBadgeBtn = Instance.new("TextButton")
+	discordQuickBadgeBtn.Name = "DiscordQuickCopyBtn"
+	discordQuickBadgeBtn.Size = UDim2.fromOffset(112, 20)
+	discordQuickBadgeBtn.Position = UDim2.new(1, -118, 0.5, -10)
+	discordQuickBadgeBtn.Font = Enum.Font.GothamBold
+	discordQuickBadgeBtn.TextSize = 9
+	discordQuickBadgeBtn.Text = "💬 Chép Discord (0)"
+	discordQuickBadgeBtn.Parent = leftHeader
+	stylePrettyButton(discordQuickBadgeBtn, Color3.fromRGB(78, 98, 222), Color3.fromRGB(175, 195, 255), Color3.fromRGB(255, 255, 255), Color3.fromRGB(98, 118, 245), Color3.fromRGB(58, 74, 185))
+
+	local codeScroll = Instance.new("ScrollingFrame")
+	codeScroll.Name = "CodeLinesScroll4Way"
+	codeScroll.Size = UDim2.new(1, -8, 1, -60)
+	codeScroll.Position = UDim2.fromOffset(4, 30)
+	codeScroll.BackgroundColor3 = Color3.fromRGB(11, 14, 22)
+	codeScroll.BorderSizePixel = 0
+	codeScroll.ScrollBarThickness = 5
+	codeScroll.ScrollBarImageColor3 = Color3.fromRGB(255, 205, 65)
+	codeScroll.ElasticBehavior = Enum.ElasticBehavior.Always
+	codeScroll.ScrollingDirection = Enum.ScrollingDirection.XY
+	codeScroll.CanvasSize = UDim2.fromOffset(900, 600)
+	codeScroll.Parent = leftPane
+	Instance.new("UICorner", codeScroll).CornerRadius = UDim.new(0, 8)
+
+	local hitBar = Instance.new("ScrollingFrame")
+	hitBar.Size = UDim2.new(1, -8, 0, 24)
+	hitBar.Position = UDim2.new(0, 4, 1, -27)
+	hitBar.BackgroundColor3 = Color3.fromRGB(22, 27, 38)
+	hitBar.BorderSizePixel = 0
+	hitBar.ScrollBarThickness = 2
+	hitBar.CanvasSize = UDim2.fromOffset(600, 24)
+	hitBar.Parent = leftPane
+	Instance.new("UICorner", hitBar).CornerRadius = UDim.new(0, 6)
+	local hitLayout = Instance.new("UIListLayout")
+	hitLayout.FillDirection = Enum.FillDirection.Horizontal
+	hitLayout.Padding = UDim.new(0, 4)
+	hitLayout.Parent = hitBar
+
+	-- --- CỘT PHẢI: XEM ẢNH NHANH VIP ---
+	local rightPane = Instance.new("Frame")
+	rightPane.Name = "RightImageInspectorPane"
+	rightPane.Size = UDim2.new(0.35, -4, 1, 0)
+	rightPane.Position = UDim2.new(0.65, 4, 0, 0)
+	rightPane.BackgroundColor3 = Color3.fromRGB(18, 22, 34)
+	rightPane.BorderSizePixel = 0
+	rightPane.Parent = bodyArea
+	Instance.new("UICorner", rightPane).CornerRadius = UDim.new(0, 10)
+	local rpStroke = Instance.new("UIStroke", rightPane)
+	rpStroke.Color = Color3.fromRGB(255, 205, 65)
+	rpStroke.Thickness = 1.4
+	addVipGradient(rpStroke, Color3.fromRGB(255, 205, 65), Color3.fromRGB(95, 165, 255), 90)
+
+	local rightHeader = Instance.new("Frame")
+	rightHeader.Size = UDim2.new(1, 0, 0, 28)
+	rightHeader.BackgroundColor3 = Color3.fromRGB(26, 32, 48)
+	rightHeader.BorderSizePixel = 0
+	rightHeader.Parent = rightPane
+	Instance.new("UICorner", rightHeader).CornerRadius = UDim.new(0, 10)
+
+	local rightHeaderLbl = Instance.new("TextLabel")
+	rightHeaderLbl.Size = UDim2.new(1, -12, 1, 0)
+	rightHeaderLbl.Position = UDim2.fromOffset(8, 0)
+	rightHeaderLbl.BackgroundTransparency = 1
+	rightHeaderLbl.Text = "🖼️ Xem Ảnh Nhanh VIP"
+	rightHeaderLbl.TextColor3 = Color3.fromRGB(255, 215, 75)
+	rightHeaderLbl.Font = Enum.Font.GothamBold
+	rightHeaderLbl.TextSize = 11
+	rightHeaderLbl.TextXAlignment = Enum.TextXAlignment.Center
+	rightHeaderLbl.Parent = rightHeader
+
+	local previewCanvas = Instance.new("Frame")
+	previewCanvas.Name = "ImagePreviewCanvas"
+	previewCanvas.Size = UDim2.new(1, -14, 1, -162)
+	previewCanvas.Position = UDim2.fromOffset(7, 34)
+	previewCanvas.BackgroundColor3 = Color3.fromRGB(12, 15, 23)
+	previewCanvas.BorderSizePixel = 0
+	previewCanvas.ClipsDescendants = true
+	previewCanvas.Parent = rightPane
+	Instance.new("UICorner", previewCanvas).CornerRadius = UDim.new(0, 9)
+	local pvStroke = Instance.new("UIStroke", previewCanvas)
+	pvStroke.Color = Color3.fromRGB(78, 102, 148)
+	pvStroke.Thickness = 1.2
+
+	local previewImg = Instance.new("ImageLabel")
+	previewImg.Name = "PreviewImageDisplay"
+	previewImg.Size = UDim2.new(0.88, 0, 0.88, 0)
+	previewImg.Position = UDim2.new(0.06, 0, 0.06, 0)
+	previewImg.BackgroundTransparency = 1
+	previewImg.Image = normalizeAssetId(TOGGLE_CIRCLE_IMAGE_ID)
+	previewImg.ScaleType = Enum.ScaleType.Fit
+	previewImg.Parent = previewCanvas
+
+	local pvPlaceholderLbl = Instance.new("TextLabel")
+	pvPlaceholderLbl.Size = UDim2.new(1, -16, 0, 32)
+	pvPlaceholderLbl.Position = UDim2.new(0, 8, 0.5, -16)
+	pvPlaceholderLbl.BackgroundTransparency = 1
+	pvPlaceholderLbl.Text = "Dán ID ảnh bên dưới\nrồi bấm ▶ Chạy Xem Ảnh"
+	pvPlaceholderLbl.TextColor3 = Color3.fromRGB(145, 160, 190)
+	pvPlaceholderLbl.Font = Enum.Font.Gotham
+	pvPlaceholderLbl.TextSize = 10
+	pvPlaceholderLbl.Visible = false
+	pvPlaceholderLbl.Parent = previewCanvas
+
+	local imgToolsRow = Instance.new("Frame")
+	imgToolsRow.Size = UDim2.new(1, -14, 0, 24)
+	imgToolsRow.Position = UDim2.new(0, 7, 1, -124)
+	imgToolsRow.BackgroundTransparency = 1
+	imgToolsRow.Parent = rightPane
+
+	local toggleBgBtn = Instance.new("TextButton")
+	toggleBgBtn.Size = UDim2.new(0.34, -3, 1, 0)
+	toggleBgBtn.Position = UDim2.fromOffset(0, 0)
+	toggleBgBtn.Font = Enum.Font.GothamBold
+	toggleBgBtn.TextSize = 9
+	toggleBgBtn.Text = "🌗 Tối"
+	toggleBgBtn.Parent = imgToolsRow
+	stylePrettyButton(toggleBgBtn, Color3.fromRGB(42, 54, 78), Color3.fromRGB(125, 155, 215), Color3.fromRGB(235, 242, 255), Color3.fromRGB(54, 68, 98), Color3.fromRGB(32, 42, 62))
+
+	local toggleScaleBtn = Instance.new("TextButton")
+	toggleScaleBtn.Size = UDim2.new(0.34, -3, 1, 0)
+	toggleScaleBtn.Position = UDim2.new(0.34, 1.5, 0, 0)
+	toggleScaleBtn.Font = Enum.Font.GothamBold
+	toggleScaleBtn.TextSize = 9
+	toggleScaleBtn.Text = "📐 Fit"
+	toggleScaleBtn.Parent = imgToolsRow
+	stylePrettyButton(toggleScaleBtn, Color3.fromRGB(42, 54, 78), Color3.fromRGB(125, 155, 215), Color3.fromRGB(235, 242, 255), Color3.fromRGB(54, 68, 98), Color3.fromRGB(32, 42, 62))
+
+	local copyImgIdBtn = Instance.new("TextButton")
+	copyImgIdBtn.Size = UDim2.new(0.32, -2, 1, 0)
+	copyImgIdBtn.Position = UDim2.new(0.68, 2, 0, 0)
+	copyImgIdBtn.Font = Enum.Font.GothamBold
+	copyImgIdBtn.TextSize = 9
+	copyImgIdBtn.Text = "📋 ID"
+	copyImgIdBtn.Parent = imgToolsRow
+	stylePrettyButton(copyImgIdBtn, Color3.fromRGB(54, 82, 138), Color3.fromRGB(155, 200, 255), Color3.fromRGB(255, 232, 115), Color3.fromRGB(68, 102, 172), Color3.fromRGB(40, 62, 108))
+
+	local idHintLbl = Instance.new("TextLabel")
+	idHintLbl.Size = UDim2.new(1, -14, 0, 14)
+	idHintLbl.Position = UDim2.new(0, 7, 1, -97)
+	idHintLbl.BackgroundTransparency = 1
+	idHintLbl.Text = "Gắn ID Ảnh: rbxassetid://"
+	idHintLbl.TextColor3 = Color3.fromRGB(175, 192, 225)
+	idHintLbl.Font = Enum.Font.GothamBold
+	idHintLbl.TextSize = 10
+	idHintLbl.TextXAlignment = Enum.TextXAlignment.Left
+	idHintLbl.Parent = rightPane
+
+	local imgIdInputBox = Instance.new("TextBox")
+	imgIdInputBox.Name = "ImageInspectorInput"
+	imgIdInputBox.Size = UDim2.new(1, -14, 0, 28)
+	imgIdInputBox.Position = UDim2.new(0, 7, 1, -81)
+	imgIdInputBox.BackgroundColor3 = Color3.fromRGB(30, 36, 50)
+	imgIdInputBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+	imgIdInputBox.PlaceholderText = "Nhập số ID hoặc rbxassetid://..."
+	imgIdInputBox.PlaceholderColor3 = Color3.fromRGB(138, 148, 172)
+	imgIdInputBox.Text = "84033903679356"
+	imgIdInputBox.ClearTextOnFocus = false
+	imgIdInputBox.Font = Enum.Font.Code
+	imgIdInputBox.TextSize = 11
+	imgIdInputBox.BorderSizePixel = 0
+	imgIdInputBox.Parent = rightPane
+	Instance.new("UICorner", imgIdInputBox).CornerRadius = UDim.new(0, 7)
+	local inpStroke = Instance.new("UIStroke", imgIdInputBox)
+	inpStroke.Color = Color3.fromRGB(85, 118, 178)
+	inpStroke.Thickness = 1
+
+	local runPreviewImgBtn = Instance.new("TextButton")
+	runPreviewImgBtn.Name = "RunPreviewImageBtn"
+	runPreviewImgBtn.Size = UDim2.new(1, -14, 0, 29)
+	runPreviewImgBtn.Position = UDim2.new(0, 7, 1, -49)
+	runPreviewImgBtn.Font = Enum.Font.GothamBold
+	runPreviewImgBtn.TextSize = 11
+	runPreviewImgBtn.Text = "▶ Chạy Xem Ảnh"
+	runPreviewImgBtn.Parent = rightPane
+	stylePrettyButton(runPreviewImgBtn, Color3.fromRGB(54, 98, 176), Color3.fromRGB(150, 205, 255), Color3.fromRGB(255, 255, 255), Color3.fromRGB(72, 126, 216), Color3.fromRGB(38, 72, 136))
+
+	local imgStatusLbl = Instance.new("TextLabel")
+	imgStatusLbl.Name = "ImageInspectorStatus"
+	imgStatusLbl.Size = UDim2.new(1, -14, 0, 16)
+	imgStatusLbl.Position = UDim2.new(0, 7, 1, -18)
+	imgStatusLbl.BackgroundTransparency = 1
+	imgStatusLbl.Text = "Trạng thái: Sẵn sàng xem ảnh"
+	imgStatusLbl.TextColor3 = Color3.fromRGB(145, 225, 175)
+	imgStatusLbl.Font = Enum.Font.Gotham
+	imgStatusLbl.TextSize = 9
+	imgStatusLbl.TextTruncate = Enum.TextTruncate.AtEnd
+	imgStatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+	imgStatusLbl.Parent = rightPane
+
+	-- =================================================================
+	-- THANH TRẠNG THÁI & TÌM KIẾM / LỌC DƯỚI CÙNG
+	-- =================================================================
+	local bottomBar = Instance.new("Frame")
+	bottomBar.Name = "BottomStatusAndFilterBar"
+	bottomBar.Size = UDim2.new(1, -16, 0, 38)
+	bottomBar.Position = UDim2.new(0, 8, 1, -44)
+	bottomBar.BackgroundColor3 = Color3.fromRGB(20, 25, 37)
+	bottomBar.BorderSizePixel = 0
+	bottomBar.Parent = studio
+	Instance.new("UICorner", bottomBar).CornerRadius = UDim.new(0, 9)
+	local botStroke = Instance.new("UIStroke", bottomBar)
+	botStroke.Color = Color3.fromRGB(62, 82, 122)
+	botStroke.Thickness = 1
+
+	local statusBanner = Instance.new("TextLabel")
+	statusBanner.Size = UDim2.new(1, -362, 1, 0)
+	statusBanner.Position = UDim2.fromOffset(10, 0)
+	statusBanner.BackgroundTransparency = 1
+	statusBanner.Text = "Tổng: 0 mục | Đã dừng"
+	statusBanner.TextColor3 = Color3.fromRGB(185, 225, 205)
+	statusBanner.Font = Enum.Font.Gotham
+	statusBanner.TextSize = 10
+	statusBanner.TextTruncate = Enum.TextTruncate.AtEnd
+	statusBanner.TextXAlignment = Enum.TextXAlignment.Left
+	statusBanner.Parent = bottomBar
+
+	local filterModeBtn = Instance.new("TextButton")
+	filterModeBtn.Name = "ToggleKeywordFilterModeBtn"
+	filterModeBtn.Size = UDim2.fromOffset(66, 28)
+	filterModeBtn.Position = UDim2.new(1, -352, 0.5, -14)
+	filterModeBtn.Font = Enum.Font.GothamBold
+	filterModeBtn.TextSize = 10
+	filterModeBtn.Text = "⚡ Lọc: BẬT"
+	filterModeBtn.Parent = bottomBar
+	stylePrettyButton(filterModeBtn, Color3.fromRGB(235, 165, 38), Color3.fromRGB(255, 232, 135), Color3.fromRGB(18, 22, 32), Color3.fromRGB(250, 182, 48), Color3.fromRGB(205, 135, 24))
+
+	local searchBox = Instance.new("TextBox")
+	searchBox.Name = "EditorSearchBox"
+	searchBox.Size = UDim2.fromOffset(142, 28)
+	searchBox.Position = UDim2.new(1, -282, 0.5, -14)
+	searchBox.BackgroundColor3 = Color3.fromRGB(32, 38, 52)
+	searchBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+	searchBox.PlaceholderText = "🔍 Tìm / Lọc chữ..."
+	searchBox.PlaceholderColor3 = Color3.fromRGB(145, 155, 178)
+	searchBox.Text = ""
+	searchBox.ClearTextOnFocus = false
+	searchBox.Font = Enum.Font.Gotham
+	searchBox.TextSize = 11
+	searchBox.BorderSizePixel = 0
+	searchBox.Parent = bottomBar
+	Instance.new("UICorner", searchBox).CornerRadius = UDim.new(0, 7)
+
+	local matchCountLbl = Instance.new("TextLabel")
+	matchCountLbl.Size = UDim2.fromOffset(44, 28)
+	matchCountLbl.Position = UDim2.new(1, -136, 0.5, -14)
+	matchCountLbl.BackgroundTransparency = 1
+	matchCountLbl.Text = "0/0"
+	matchCountLbl.TextColor3 = Color3.fromRGB(255, 225, 85)
+	matchCountLbl.Font = Enum.Font.GothamBold
+	matchCountLbl.TextSize = 10
+	matchCountLbl.Parent = bottomBar
+
+	local prevMatchBtn = Instance.new("TextButton")
+	prevMatchBtn.Size = UDim2.fromOffset(27, 26)
+	prevMatchBtn.Position = UDim2.new(1, -90, 0.5, -13)
+	prevMatchBtn.Font = Enum.Font.GothamBold
+	prevMatchBtn.TextSize = 12
+	prevMatchBtn.Text = "↑"
+	prevMatchBtn.Parent = bottomBar
+	stylePrettyButton(prevMatchBtn, Color3.fromRGB(52, 66, 94), Color3.fromRGB(150, 185, 245), Color3.fromRGB(255, 255, 255), Color3.fromRGB(66, 84, 120), Color3.fromRGB(38, 48, 70))
+
+	local nextMatchBtn = Instance.new("TextButton")
+	nextMatchBtn.Size = UDim2.fromOffset(27, 26)
+	nextMatchBtn.Position = UDim2.new(1, -60, 0.5, -13)
+	nextMatchBtn.Font = Enum.Font.GothamBold
+	nextMatchBtn.TextSize = 12
+	nextMatchBtn.Text = "↓"
+	nextMatchBtn.Parent = bottomBar
+	stylePrettyButton(nextMatchBtn, Color3.fromRGB(52, 66, 94), Color3.fromRGB(150, 185, 245), Color3.fromRGB(255, 255, 255), Color3.fromRGB(66, 84, 120), Color3.fromRGB(38, 48, 70))
+
+	local clearSearchBtn = Instance.new("TextButton")
+	clearSearchBtn.Size = UDim2.fromOffset(24, 26)
+	clearSearchBtn.Position = UDim2.new(1, -29, 0.5, -13)
+	clearSearchBtn.Font = Enum.Font.GothamBold
+	clearSearchBtn.TextSize = 10
+	clearSearchBtn.Text = "✕"
+	clearSearchBtn.Parent = bottomBar
+	stylePrettyButton(clearSearchBtn, Color3.fromRGB(145, 52, 68), Color3.fromRGB(255, 145, 165), Color3.fromRGB(255, 255, 255), Color3.fromRGB(175, 64, 84), Color3.fromRGB(110, 36, 50))
+
+	-- =================================================================
+	-- POPUP LOADSTRING SCRIPT KHÁC & QUÉT HẾT DỮ LIỆU TỪNG SCRIPT
+	-- =================================================================
+	local multiLoadModal = Instance.new("Frame")
+	multiLoadModal.Name = "MultiLoadstringModal"
+	multiLoadModal.Size = UDim2.fromOffset(368, 224)
+	multiLoadModal.Position = UDim2.new(0.5, -184, 0.5, -112)
+	multiLoadModal.BackgroundColor3 = Color3.fromRGB(18, 22, 34)
+	multiLoadModal.BorderSizePixel = 0
+	multiLoadModal.Visible = false
+	multiLoadModal.Active = true
+	multiLoadModal.ZIndex = 28
+	multiLoadModal.Parent = sg
+	Instance.new("UICorner", multiLoadModal).CornerRadius = UDim.new(0, 12)
+	local mlStroke = Instance.new("UIStroke", multiLoadModal)
+	mlStroke.Color = Color3.fromRGB(155, 125, 255)
+	mlStroke.Thickness = 1.8
+
+	local mlTitle = Instance.new("TextLabel")
+	mlTitle.Size = UDim2.new(1, -20, 0, 24)
+	mlTitle.Position = UDim2.fromOffset(10, 8)
+	mlTitle.BackgroundTransparency = 1
+	mlTitle.Text = "⚡ LOADSTRING SCRIPT KHÁC & TỰ QUÉT HẾT"
+	mlTitle.TextColor3 = Color3.fromRGB(210, 185, 255)
+	mlTitle.Font = Enum.Font.GothamBold
+	mlTitle.TextSize = 12
+	mlTitle.TextXAlignment = Enum.TextXAlignment.Left
+	mlTitle.ZIndex = 29
+	mlTitle.Parent = multiLoadModal
+
+	local mlBox = Instance.new("TextBox")
+	mlBox.Name = "ExternalScriptBox"
+	mlBox.Size = UDim2.new(1, -20, 0, 96)
+	mlBox.Position = UDim2.fromOffset(10, 36)
+	mlBox.BackgroundColor3 = Color3.fromRGB(28, 34, 48)
+	mlBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+	mlBox.PlaceholderText = 'Dán link raw hoặc loadstring(game:HttpGet("..."))() hoặc Lua script khác...'
+	mlBox.PlaceholderColor3 = Color3.fromRGB(145, 155, 180)
+	mlBox.Text = ""
+	mlBox.MultiLine = true
+	mlBox.TextWrapped = true
+	mlBox.ClearTextOnFocus = false
+	mlBox.Font = Enum.Font.Code
+	mlBox.TextSize = 11
+	mlBox.TextXAlignment = Enum.TextXAlignment.Left
+	mlBox.TextYAlignment = Enum.TextYAlignment.Top
+	mlBox.BorderSizePixel = 0
+	mlBox.ZIndex = 29
+	mlBox.Parent = multiLoadModal
+	Instance.new("UICorner", mlBox).CornerRadius = UDim.new(0, 8)
+
+	local mlStatusLbl = Instance.new("TextLabel")
+	mlStatusLbl.Size = UDim2.new(1, -20, 0, 20)
+	mlStatusLbl.Position = UDim2.fromOffset(10, 136)
+	mlStatusLbl.BackgroundTransparency = 1
+	mlStatusLbl.Text = "Tự động bắt chữ, ảnh, link Discord của từng script bạn chạy."
+	mlStatusLbl.TextColor3 = Color3.fromRGB(155, 225, 185)
+	mlStatusLbl.Font = Enum.Font.Gotham
+	mlStatusLbl.TextSize = 10
+	mlStatusLbl.TextTruncate = Enum.TextTruncate.AtEnd
+	mlStatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+	mlStatusLbl.ZIndex = 29
+	mlStatusLbl.Parent = multiLoadModal
+
+	local mlCloseBtn = Instance.new("TextButton")
+	mlCloseBtn.Size = UDim2.new(0.32, -8, 0, 36)
+	mlCloseBtn.Position = UDim2.new(0, 10, 1, -46)
+	mlCloseBtn.Font = Enum.Font.GothamBold
+	mlCloseBtn.TextSize = 12
+	mlCloseBtn.Text = "Đóng"
+	mlCloseBtn.ZIndex = 29
+	mlCloseBtn.Parent = multiLoadModal
+	stylePrettyButton(mlCloseBtn, Color3.fromRGB(58, 66, 86), Color3.fromRGB(145, 160, 195), Color3.fromRGB(255, 255, 255), Color3.fromRGB(72, 82, 106), Color3.fromRGB(42, 48, 64))
+
+	local mlRunCleanBtn = Instance.new("TextButton")
+	mlRunCleanBtn.Size = UDim2.new(0.34, -8, 0, 36)
+	mlRunCleanBtn.Position = UDim2.new(0.33, 2, 1, -46)
+	mlRunCleanBtn.Font = Enum.Font.GothamBold
+	mlRunCleanBtn.TextSize = 11
+	mlRunCleanBtn.Text = "🧹 Xóa & Load"
+	mlRunCleanBtn.ZIndex = 29
+	mlRunCleanBtn.Parent = multiLoadModal
+	stylePrettyButton(mlRunCleanBtn, Color3.fromRGB(195, 62, 82), Color3.fromRGB(255, 155, 170), Color3.fromRGB(255, 255, 255), Color3.fromRGB(220, 76, 98), Color3.fromRGB(156, 42, 60))
+
+	local mlRunAddBtn = Instance.new("TextButton")
+	mlRunAddBtn.Size = UDim2.new(0.33, -8, 0, 36)
+	mlRunAddBtn.Position = UDim2.new(0.67, -2, 1, -46)
+	mlRunAddBtn.Font = Enum.Font.GothamBold
+	mlRunAddBtn.TextSize = 11
+	mlRunAddBtn.Text = "▶ Load Thêm"
+	mlRunAddBtn.ZIndex = 29
+	mlRunAddBtn.Parent = multiLoadModal
+	stylePrettyButton(mlRunAddBtn, Color3.fromRGB(46, 168, 98), Color3.fromRGB(145, 245, 185), Color3.fromRGB(255, 255, 255), Color3.fromRGB(58, 196, 118), Color3.fromRGB(30, 128, 74))
+
+	-- =================================================================
+	-- POPUP SAO CHÉP LINK DISCORD ĐÃ BẮT ĐƯỢC
+	-- =================================================================
+	local discordModal = Instance.new("Frame")
+	discordModal.Name = "DiscordLinksModal"
+	discordModal.Size = UDim2.fromOffset(348, 214)
+	discordModal.Position = UDim2.new(0.5, -174, 0.5, -107)
+	discordModal.BackgroundColor3 = Color3.fromRGB(18, 22, 34)
+	discordModal.BorderSizePixel = 0
+	discordModal.Visible = false
+	discordModal.Active = true
+	discordModal.ZIndex = 28
+	discordModal.Parent = sg
+	Instance.new("UICorner", discordModal).CornerRadius = UDim.new(0, 12)
+	local dcStroke = Instance.new("UIStroke", discordModal)
+	dcStroke.Color = Color3.fromRGB(115, 140, 255)
+	dcStroke.Thickness = 1.8
+
+	local dcTitle = Instance.new("TextLabel")
+	dcTitle.Size = UDim2.new(1, -82, 0, 24)
+	dcTitle.Position = UDim2.fromOffset(10, 8)
+	dcTitle.BackgroundTransparency = 1
+	dcTitle.Text = "💬 LINK DISCORD CỦA SCRIPT"
+	dcTitle.TextColor3 = Color3.fromRGB(165, 188, 255)
+	dcTitle.Font = Enum.Font.GothamBold
+	dcTitle.TextSize = 12
+	dcTitle.TextXAlignment = Enum.TextXAlignment.Left
+	dcTitle.ZIndex = 29
+	dcTitle.Parent = discordModal
+
+	local dcCloseBtn = Instance.new("TextButton")
+	dcCloseBtn.Size = UDim2.fromOffset(64, 24)
+	dcCloseBtn.Position = UDim2.new(1, -74, 0, 8)
+	dcCloseBtn.Font = Enum.Font.GothamBold
+	dcCloseBtn.TextSize = 11
+	dcCloseBtn.Text = "Đóng"
+	dcCloseBtn.ZIndex = 29
+	dcCloseBtn.Parent = discordModal
+	stylePrettyButton(dcCloseBtn, Color3.fromRGB(64, 72, 92), Color3.fromRGB(150, 165, 195), Color3.fromRGB(255, 255, 255), Color3.fromRGB(78, 88, 112), Color3.fromRGB(46, 52, 68))
+
+	local dcScroll = Instance.new("ScrollingFrame")
+	dcScroll.Size = UDim2.new(1, -20, 1, -46)
+	dcScroll.Position = UDim2.fromOffset(10, 38)
+	dcScroll.BackgroundColor3 = Color3.fromRGB(12, 15, 23)
+	dcScroll.BorderSizePixel = 0
+	dcScroll.ScrollBarThickness = 4
+	dcScroll.ScrollBarImageColor3 = Color3.fromRGB(115, 140, 255)
+	dcScroll.CanvasSize = UDim2.fromOffset(0, 48)
+	dcScroll.ZIndex = 29
+	dcScroll.Parent = discordModal
+	Instance.new("UICorner", dcScroll).CornerRadius = UDim.new(0, 8)
+
+	-- =================================================================
+	-- POPUP ĐỔI CHỮ KHI ẤN VÀO DÒNG (2 LỰA CHỌN: HỦY & LƯU; LƯU = MẤT POPUP)
+	-- =================================================================
+	local lineEditModal = Instance.new("Frame")
+	lineEditModal.Name = "SingleLineEditPopup"
+	lineEditModal.Size = UDim2.fromOffset(316, 174)
+	lineEditModal.Position = UDim2.new(0.5, -158, 0.38, -87)
+	lineEditModal.BackgroundColor3 = Color3.fromRGB(20, 25, 36)
+	lineEditModal.BorderSizePixel = 0
+	lineEditModal.Visible = false
+	lineEditModal.Active = true
+	lineEditModal.ZIndex = 30
+	lineEditModal.Parent = sg
+	Instance.new("UICorner", lineEditModal).CornerRadius = UDim.new(0, 12)
+	local leStroke = Instance.new("UIStroke", lineEditModal)
+	leStroke.Color = Color3.fromRGB(255, 205, 65)
+	leStroke.Thickness = 1.8
+
+	local leTitle = Instance.new("TextLabel")
+	leTitle.Size = UDim2.new(1, -20, 0, 22)
+	leTitle.Position = UDim2.fromOffset(10, 8)
+	leTitle.BackgroundTransparency = 1
+	leTitle.Text = "✨ Đổi chữ"
+	leTitle.TextColor3 = Color3.fromRGB(255, 215, 75)
+	leTitle.Font = Enum.Font.GothamBold
+	leTitle.TextSize = 13
+	leTitle.TextXAlignment = Enum.TextXAlignment.Left
+	leTitle.ZIndex = 31
+	leTitle.Parent = lineEditModal
+
+	local leOrigLbl = Instance.new("TextLabel")
+	leOrigLbl.Size = UDim2.new(1, -20, 0, 24)
+	leOrigLbl.Position = UDim2.fromOffset(10, 32)
+	leOrigLbl.BackgroundTransparency = 1
+	leOrigLbl.Text = "Chữ gốc: ..."
+	leOrigLbl.TextColor3 = Color3.fromRGB(175, 188, 210)
+	leOrigLbl.Font = Enum.Font.Code
+	leOrigLbl.TextSize = 11
+	leOrigLbl.TextTruncate = Enum.TextTruncate.AtEnd
+	leOrigLbl.TextXAlignment = Enum.TextXAlignment.Left
+	leOrigLbl.ZIndex = 31
+	leOrigLbl.Parent = lineEditModal
+
+	local leInputBox = Instance.new("TextBox")
+	leInputBox.Size = UDim2.new(1, -20, 0, 38)
+	leInputBox.Position = UDim2.fromOffset(10, 62)
+	leInputBox.BackgroundColor3 = Color3.fromRGB(34, 40, 54)
+	leInputBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+	leInputBox.PlaceholderText = "Nhập chữ mới..."
+	leInputBox.PlaceholderColor3 = Color3.fromRGB(145, 152, 175)
+	leInputBox.Text = ""
+	leInputBox.ClearTextOnFocus = false
+	leInputBox.Font = Enum.Font.Gotham
+	leInputBox.TextSize = 13
+	leInputBox.BorderSizePixel = 0
+	leInputBox.ZIndex = 31
+	leInputBox.Parent = lineEditModal
+	Instance.new("UICorner", leInputBox).CornerRadius = UDim.new(0, 8)
+
+	local leCancelBtn = Instance.new("TextButton")
+	leCancelBtn.Name = "CancelLineEditBtn"
+	leCancelBtn.Size = UDim2.new(0.5, -14, 0, 36)
+	leCancelBtn.Position = UDim2.new(0, 10, 1, -46)
+	leCancelBtn.Font = Enum.Font.GothamBold
+	leCancelBtn.TextSize = 13
+	leCancelBtn.Text = "Hủy"
+	leCancelBtn.ZIndex = 31
+	leCancelBtn.Parent = lineEditModal
+	stylePrettyButton(leCancelBtn, Color3.fromRGB(64, 70, 88), Color3.fromRGB(150, 162, 192), Color3.fromRGB(255, 255, 255), Color3.fromRGB(78, 86, 108), Color3.fromRGB(46, 52, 68))
+
+	local leSaveBtn = Instance.new("TextButton")
+	leSaveBtn.Name = "SaveLineEditBtn"
+	leSaveBtn.Size = UDim2.new(0.5, -14, 0, 36)
+	leSaveBtn.Position = UDim2.new(0.5, 4, 1, -46)
+	leSaveBtn.Font = Enum.Font.GothamBold
+	leSaveBtn.TextSize = 13
+	leSaveBtn.Text = "Lưu"
+	leSaveBtn.ZIndex = 31
+	leSaveBtn.Parent = lineEditModal
+	stylePrettyButton(leSaveBtn, Color3.fromRGB(45, 175, 95), Color3.fromRGB(145, 245, 185), Color3.fromRGB(255, 255, 255), Color3.fromRGB(58, 198, 114), Color3.fromRGB(28, 134, 72))
+
+	-- =================================================================
+	-- SPLASH MINI VIP KHI BUNG UI
+	-- =================================================================
+	local splashOverlay = Instance.new("Frame")
+	splashOverlay.Name = "StudioVipSplashMini"
+	splashOverlay.Size = UDim2.new(1, 0, 1, 0)
+	splashOverlay.Position = UDim2.fromOffset(0, 0)
+	splashOverlay.BackgroundColor3 = Color3.fromRGB(12, 16, 25)
+	splashOverlay.BackgroundTransparency = 0
+	splashOverlay.BorderSizePixel = 0
+	splashOverlay.Visible = false
+	splashOverlay.Active = true
+	splashOverlay.ZIndex = 25
+	splashOverlay.Parent = studio
+	Instance.new("UICorner", splashOverlay).CornerRadius = UDim.new(0, 14)
+
+	local splashCard = Instance.new("Frame")
+	splashCard.Name = "SplashCenterCard"
+	splashCard.Size = UDim2.fromOffset(312, 126)
+	splashCard.Position = UDim2.new(0.5, -156, 0.5, -63)
+	splashCard.BackgroundColor3 = Color3.fromRGB(20, 26, 39)
+	splashCard.BorderSizePixel = 0
+	splashCard.ZIndex = 26
+	splashCard.Parent = splashOverlay
+	Instance.new("UICorner", splashCard).CornerRadius = UDim.new(0, 12)
+	local splashCardStroke = Instance.new("UIStroke", splashCard)
+	splashCardStroke.Color = Color3.fromRGB(255, 205, 65)
+	splashCardStroke.Thickness = 1.8
+	addVipGradient(splashCardStroke, Color3.fromRGB(255, 205, 65), Color3.fromRGB(95, 165, 255), 25)
+
+	local splashLogoLbl = Instance.new("TextLabel")
+	splashLogoLbl.Size = UDim2.new(1, -24, 0, 28)
+	splashLogoLbl.Position = UDim2.fromOffset(12, 14)
+	splashLogoLbl.BackgroundTransparency = 1
+	splashLogoLbl.Text = "👑 GAU STUDIO • " .. STUDIO_VERSION_TAG
+	splashLogoLbl.TextColor3 = Color3.fromRGB(255, 215, 75)
+	splashLogoLbl.Font = Enum.Font.GothamBold
+	splashLogoLbl.TextSize = 14
+	splashLogoLbl.ZIndex = 27
+	splashLogoLbl.Parent = splashCard
+
+	local splashMetaLbl = Instance.new("TextLabel")
+	splashMetaLbl.Size = UDim2.new(1, -24, 0, 22)
+	splashMetaLbl.Position = UDim2.fromOffset(12, 46)
+	splashMetaLbl.BackgroundTransparency = 1
+	splashMetaLbl.Text = "0 mục • Bắt Discord & Loadstring Đa Script"
+	splashMetaLbl.TextColor3 = Color3.fromRGB(165, 225, 195)
+	splashMetaLbl.Font = Enum.Font.GothamBold
+	splashMetaLbl.TextSize = 11
+	splashMetaLbl.ZIndex = 27
+	splashMetaLbl.Parent = splashCard
+
+	local splashBarTrack = Instance.new("Frame")
+	splashBarTrack.Size = UDim2.new(1, -36, 0, 6)
+	splashBarTrack.Position = UDim2.fromOffset(18, 82)
+	splashBarTrack.BackgroundColor3 = Color3.fromRGB(36, 44, 62)
+	splashBarTrack.BorderSizePixel = 0
+	splashBarTrack.ZIndex = 27
+	splashBarTrack.Parent = splashCard
+	Instance.new("UICorner", splashBarTrack).CornerRadius = UDim.new(1, 0)
+
+	local splashBarFill = Instance.new("Frame")
+	splashBarFill.Size = UDim2.new(0, 0, 1, 0)
+	splashBarFill.Position = UDim2.fromOffset(0, 0)
+	splashBarFill.BackgroundColor3 = Color3.fromRGB(255, 205, 65)
+	splashBarFill.BorderSizePixel = 0
+	splashBarFill.ZIndex = 28
+	splashBarFill.Parent = splashBarTrack
+	Instance.new("UICorner", splashBarFill).CornerRadius = UDim.new(1, 0)
+	addVipGradient(splashBarFill, Color3.fromRGB(255, 205, 65), Color3.fromRGB(72, 215, 135), 0)
+
+	local splashSubLbl = Instance.new("TextLabel")
+	splashSubLbl.Size = UDim2.new(1, -24, 0, 18)
+	splashSubLbl.Position = UDim2.fromOffset(12, 94)
+	splashSubLbl.BackgroundTransparency = 1
+	splashSubLbl.Text = "Đang khởi tạo giao diện All-In-One..."
+	splashSubLbl.TextColor3 = Color3.fromRGB(155, 168, 194)
+	splashSubLbl.Font = Enum.Font.Gotham
+	splashSubLbl.TextSize = 10
+	splashSubLbl.ZIndex = 27
+	splashSubLbl.Parent = splashCard
+
+	-- =================================================================
+	-- LOGIC XEM ẢNH NHANH VIP
+	-- =================================================================
+	local previewBgMode = 1
+	local previewScaleMode = "Fit"
+	local lastPreviewAssetStr = normalizeAssetId(TOGGLE_CIRCLE_IMAGE_ID)
+
+	local function runImageInspectorPreview(rawInput)
+		local trimmed = tostring(rawInput or ""):gsub("^%s+", ""):gsub("%s+$", "")
+		if trimmed == "" then
+			previewImg.Image = ""
+			pvPlaceholderLbl.Visible = true
+			imgStatusLbl.TextColor3 = Color3.fromRGB(255, 120, 120)
+			imgStatusLbl.Text = "Trạng thái: Vui lòng nhập ID ảnh!"
+			return
+		end
+
+		local assetUri = normalizeAssetId(trimmed)
+		lastPreviewAssetStr = assetUri
+		pvPlaceholderLbl.Visible = false
+		previewImg.Image = assetUri
+		imgStatusLbl.TextColor3 = Color3.fromRGB(255, 215, 85)
+		imgStatusLbl.Text = "Đang tải ID: " .. tostring(trimmed) .. "..."
+
+		task.spawn(function()
+			local ok = pcall(function()
+				ContentProvider:PreloadAsync({ previewImg })
+			end)
+			if not sg.Parent then return end
+			if ok and previewImg.Image == assetUri then
+				imgStatusLbl.TextColor3 = Color3.fromRGB(115, 240, 155)
+				imgStatusLbl.Text = "Đang hiển thị ID: " .. tostring(trimmed)
+			elseif previewImg.Image == assetUri then
+				imgStatusLbl.TextColor3 = Color3.fromRGB(255, 145, 115)
+				imgStatusLbl.Text = "Đã nạp ID: " .. tostring(trimmed)
+			end
+		end)
+	end
+
+	runPreviewImgBtn.MouseButton1Click:Connect(function()
+		runImageInspectorPreview(imgIdInputBox.Text)
+	end)
+
+	imgIdInputBox.FocusLost:Connect(function(enterPressed)
+		if enterPressed then
+			runImageInspectorPreview(imgIdInputBox.Text)
+		end
+	end)
+
+	toggleBgBtn.MouseButton1Click:Connect(function()
+		previewBgMode = (previewBgMode % 3) + 1
+		if previewBgMode == 1 then
+			previewCanvas.BackgroundColor3 = Color3.fromRGB(12, 15, 23)
+			toggleBgBtn.Text = "🌗 Tối"
+		elseif previewBgMode == 2 then
+			previewCanvas.BackgroundColor3 = Color3.fromRGB(235, 240, 248)
+			toggleBgBtn.Text = "☀️ Sáng"
+		else
+			previewCanvas.BackgroundColor3 = Color3.fromRGB(26, 48, 72)
+			toggleBgBtn.Text = "🌌 Xanh"
+		end
+	end)
+
+	toggleScaleBtn.MouseButton1Click:Connect(function()
+		if previewScaleMode == "Fit" then
+			previewScaleMode = "Crop"
+			previewImg.ScaleType = Enum.ScaleType.Crop
+			toggleScaleBtn.Text = "📐 Crop"
+		else
+			previewScaleMode = "Fit"
+			previewImg.ScaleType = Enum.ScaleType.Fit
+			toggleScaleBtn.Text = "📐 Fit"
+		end
+	end)
+
+	copyImgIdBtn.MouseButton1Click:Connect(function()
+		local clipFn = setclipboard or toclipboard
+		if type(clipFn) == "function" then
+			pcall(clipFn, lastPreviewAssetStr)
+			imgStatusLbl.TextColor3 = Color3.fromRGB(115, 240, 155)
+			imgStatusLbl.Text = "Đã chép: " .. lastPreviewAssetStr
+		else
+			imgStatusLbl.TextColor3 = Color3.fromRGB(255, 120, 120)
+			imgStatusLbl.Text = "Executor không hỗ trợ chép!"
+		end
+	end)
+
+	-- =================================================================
+	-- LOGIC DANH SÁCH LINK DISCORD & SAO CHÉP NHANH
+	-- =================================================================
+	local function copyTextToClipboardSafe(txt, labelOk)
+		local clipFn = setclipboard or toclipboard
+		if type(clipFn) == "function" then
+			local ok = pcall(clipFn, tostring(txt or ""))
+			if ok then
+				statusBanner.TextColor3 = Color3.fromRGB(135, 245, 175)
+				statusBanner.Text = labelOk or ("💬 Đã sao chép: " .. tostring(txt))
+				return true
+			end
+		end
+		statusBanner.TextColor3 = Color3.fromRGB(255, 120, 120)
+		statusBanner.Text = "Executor không hỗ trợ sao chép clipboard!"
+		return false
+	end
+
+	local function refreshDiscordModalList()
+		for _, child in ipairs(dcScroll:GetChildren()) do
+			if child:IsA("Frame") or child:IsA("TextLabel") then
+				child:Destroy()
+			end
+		end
+		discordQuickBadgeBtn.Text = "💬 Chép Discord (" .. tostring(#CAPTURED.DISCORD) .. ")"
+
+		if #CAPTURED.DISCORD == 0 then
+			local emptyLbl = Instance.new("TextLabel")
+			emptyLbl.Size = UDim2.new(1, -16, 0, 40)
+			emptyLbl.Position = UDim2.fromOffset(8, 8)
+			emptyLbl.BackgroundTransparency = 1
+			emptyLbl.Text = "Chưa bắt được link Discord nào từ script đang chạy."
+			emptyLbl.TextColor3 = Color3.fromRGB(150, 162, 188)
+			emptyLbl.Font = Enum.Font.Gotham
+			emptyLbl.TextSize = 11
+			emptyLbl.ZIndex = 30
+			emptyLbl.Parent = dcScroll
+			dcScroll.CanvasSize = UDim2.fromOffset(0, 56)
+			return
+		end
+
+		local rowH = 34
+		local gap = 5
+		for idx, item in ipairs(CAPTURED.DISCORD) do
+			local linkStr = tostring(item.value or "")
+			local row = Instance.new("Frame")
+			row.Size = UDim2.new(1, -10, 0, rowH)
+			row.Position = UDim2.fromOffset(5, 5 + (idx - 1) * (rowH + gap))
+			row.BackgroundColor3 = Color3.fromRGB(22, 28, 42)
+			row.BorderSizePixel = 0
+			row.ZIndex = 30
+			row.Parent = dcScroll
+			Instance.new("UICorner", row).CornerRadius = UDim.new(0, 7)
+
+			local lbl = Instance.new("TextLabel")
+			lbl.Size = UDim2.new(1, -76, 1, 0)
+			lbl.Position = UDim2.fromOffset(8, 0)
+			lbl.BackgroundTransparency = 1
+			lbl.Text = linkStr
+			lbl.TextColor3 = Color3.fromRGB(185, 205, 255)
+			lbl.Font = Enum.Font.Code
+			lbl.TextSize = 10
+			lbl.TextTruncate = Enum.TextTruncate.AtEnd
+			lbl.TextXAlignment = Enum.TextXAlignment.Left
+			lbl.ZIndex = 31
+			lbl.Parent = row
+
+			local cpBtn = Instance.new("TextButton")
+			cpBtn.Size = UDim2.fromOffset(62, 24)
+			cpBtn.Position = UDim2.new(1, -68, 0.5, -12)
+			cpBtn.Font = Enum.Font.GothamBold
+			cpBtn.TextSize = 10
+			cpBtn.Text = "📋 Chép"
+			cpBtn.ZIndex = 31
+			cpBtn.Parent = row
+			stylePrettyButton(cpBtn, Color3.fromRGB(78, 98, 222), Color3.fromRGB(175, 195, 255), Color3.fromRGB(255, 255, 255), Color3.fromRGB(98, 118, 245), Color3.fromRGB(58, 74, 185))
+			cpBtn.MouseButton1Click:Connect(function()
+				playButtonClickSound()
+				if copyTextToClipboardSafe(linkStr, "💬 Đã chép link Discord: " .. linkStr) then
+					cpBtn.Text = "✅ Xong"
+					task.delay(1, function()
+						if cpBtn and cpBtn.Parent then cpBtn.Text = "📋 Chép" end
+					end)
+				end
+			end)
+		end
+
+		dcScroll.CanvasSize = UDim2.fromOffset(0, math.max(52, #CAPTURED.DISCORD * (rowH + gap) + 12))
+	end
+
+	onDiscordCaptured = function()
+		discordQuickBadgeBtn.Text = "💬 Chép Discord (" .. tostring(#CAPTURED.DISCORD) .. ")"
+		if discordModal.Visible then
+			refreshDiscordModalList()
+		end
+	end
+
+	-- =================================================================
+	-- LOGIC KHO DỮ LIỆU GỐC + TÌM KIẾM CHUẨN XÁC + LỌC NHANH
+	-- =================================================================
+	local codeLines = {}
+	local visibleLineIndices = {}
+	local lineRowButtons = {}
+	local searchMatches = {}
+	local activeMatchIdx = 0
+	local editingLineIdx = nil
+	local editingOrigKey = nil
+	local editingSection = nil
+
+	local keywordFilterEnabled = true
+	local historyStack = {}
+	local historyIdx = 0
+	local splashToken = 0
+	local renderGeneration = 0
+
+	local function refreshUndoRedoButtons()
+		local canUndo = historyIdx > 1
+		local canRedo = historyIdx < #historyStack
+		undoBtn.BackgroundColor3 = canUndo and Color3.fromRGB(58, 86, 145) or Color3.fromRGB(34, 40, 54)
+		undoBtn.TextColor3 = canUndo and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(115, 124, 142)
+		redoBtn.BackgroundColor3 = canRedo and Color3.fromRGB(58, 86, 145) or Color3.fromRGB(34, 40, 54)
+		redoBtn.TextColor3 = canRedo and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(115, 124, 142)
+	end
+
+	local function cloneLines(src)
+		local copy = {}
+		for i = 1, #src do
+			copy[i] = src[i]
+		end
+		return copy
+	end
+
+	local function resetHistoryWithLines(lines)
+		historyStack = { cloneLines(lines) }
+		historyIdx = 1
+		refreshUndoRedoButtons()
+	end
+
+	local function pushHistoryLines(lines)
+		while #historyStack > historyIdx do
+			table.remove(historyStack)
+		end
+		table.insert(historyStack, cloneLines(lines))
+		if #historyStack > 50 then
+			table.remove(historyStack, 1)
+		end
+		historyIdx = #historyStack
+		refreshUndoRedoButtons()
+	end
+
+	local function getFullEditedCode()
+		return table.concat(codeLines, "\n")
+	end
+
+	local function syncOverlayConfigFromLines()
+		local currentSection = nil
+		for _, rawLine in ipairs(codeLines) do
+			local line = rawLine:gsub("^%s+", "")
+			if line:match("^TEXT%s*=%s*{") then
+				currentSection = "TEXT"
+			elseif line:match("^IMAGES%s*=%s*{") then
+				currentSection = "IMAGES"
+			elseif line:match("^IDS%s*=%s*{") then
+				currentSection = "IDS"
+			elseif line:match("^LINKS%s*=%s*{") then
+				currentSection = "LINKS"
+			elseif line:match("^CLIPBOARD%s*=%s*{") then
+				currentSection = "CLIPBOARD"
+			elseif line:match("^}%s*,?") then
+				currentSection = nil
+			elseif currentSection and not line:match("^%-%-") then
+				local k, v = line:match('^%[%"(.-)%"%]%s*=%s*%"(.-)%"')
+				if k and v then
+					OVERLAY_CONFIG[currentSection][k] = v
+				end
+			end
+		end
+	end
+
+	local function detectSectionAtLine(targetLineIdx)
+		local sec = nil
+		for i = 1, targetLineIdx do
+			local line = (codeLines[i] or ""):gsub("^%s+", "")
+			if line:match("^TEXT%s*=%s*{") then
+				sec = "TEXT"
+			elseif line:match("^IMAGES%s*=%s*{") then
+				sec = "IMAGES"
+			elseif line:match("^IDS%s*=%s*{") then
+				sec = "IDS"
+			elseif line:match("^LINKS%s*=%s*{") then
+				sec = "LINKS"
+			elseif line:match("^CLIPBOARD%s*=%s*{") then
+				sec = "CLIPBOARD"
+			elseif line:match("^}%s*,?") then
+				sec = nil
+			end
+		end
+		return sec
+	end
+
+	local LINE_ROW_HEIGHT = 22
+
+	local function refreshWordHighlightsOnly()
+		local queryLower = tostring(searchBox.Text or ""):lower()
+		local currentHitOrigLine = (#searchMatches > 0 and activeMatchIdx > 0 and searchMatches[activeMatchIdx]) and searchMatches[activeMatchIdx].origLine or nil
+
+		for visibleIdx, origLineIdx in ipairs(visibleLineIndices) do
+			local rowBtn = lineRowButtons[visibleIdx]
+			if rowBtn and rowBtn.Parent then
+				local lineTxt = codeLines[origLineIdx] or ""
+				local hasWord = (queryLower ~= "" and lineTxt:lower():find(queryLower, 1, true) ~= nil)
+				rowBtn.BackgroundColor3 = (visibleIdx % 2 == 0) and Color3.fromRGB(16, 20, 29) or Color3.fromRGB(12, 15, 23)
+				rowBtn.TextColor3 = lineTxt:match("^%s*%-%-") and Color3.fromRGB(125, 155, 140) or Color3.fromRGB(226, 236, 250)
+				if hasWord then
+					rowBtn.Text = buildExactWordHighlightedRichLine(lineTxt, queryLower, origLineIdx == currentHitOrigLine)
+				else
+					rowBtn.Text = escapeRichText(lineTxt)
+				end
+			end
+		end
+	end
+
+	local function jumpToMatch(index)
+		if #searchMatches == 0 then
+			matchCountLbl.Text = "0/0"
+			refreshWordHighlightsOnly()
+			return
+		end
+		if index < 1 then
+			index = #searchMatches
+		elseif index > #searchMatches then
+			index = 1
+		end
+		activeMatchIdx = index
+		local hit = searchMatches[activeMatchIdx]
+		matchCountLbl.Text = tostring(activeMatchIdx) .. "/" .. tostring(#searchMatches)
+
+		refreshWordHighlightsOnly()
+
+		local targetY = math.max(0, (hit.visibleRow - 3) * LINE_ROW_HEIGHT)
+		local targetX = math.max(0, (hit.col - 4) * 7)
+		local maxY = math.max(0, codeScroll.CanvasSize.Y.Offset - codeScroll.AbsoluteSize.Y)
+		local maxX = math.max(0, codeScroll.CanvasSize.X.Offset - codeScroll.AbsoluteSize.X)
+		codeScroll.CanvasPosition = Vector2.new(math.clamp(targetX, 0, maxX), math.clamp(targetY, 0, maxY))
+	end
+
+	local function openSingleLineEditor(origLineIdx)
+		local rawLine = codeLines[origLineIdx]
+		if not rawLine then
+			return
+		end
+		local trimmed = rawLine:gsub("^%s+", "")
+		if trimmed:match("^%-%-") then
+			statusBanner.TextColor3 = Color3.fromRGB(255, 200, 110)
+			statusBanner.Text = "Dòng ghi chú (--) không cần sửa!"
+			return
+		end
+
+		local k, v = trimmed:match('^%[%"(.-)%"%]%s*=%s*%"(.-)%"')
+		if not (k and v) then
+			statusBanner.TextColor3 = Color3.fromRGB(255, 200, 110)
+			statusBanner.Text = "Hãy chạm dòng có dạng [\"CŨ\"] = \"MỚI\" để đổi chữ!"
+			return
+		end
+
+		local sec = detectSectionAtLine(origLineIdx)
+		if sec == "IMAGES" or sec == "IDS" then
+			imgIdInputBox.Text = tostring(v)
+			runImageInspectorPreview(v)
+		end
+
+		editingLineIdx = origLineIdx
+		editingOrigKey = k
+		editingSection = sec
+
+		leTitle.Text = "✨ Đổi chữ • Dòng #" .. tostring(origLineIdx)
+		leOrigLbl.Text = "Gốc: " .. tostring(k)
+		leInputBox.Text = tostring(v)
+		lineEditModal.Visible = true
+		leInputBox:CaptureFocus()
+	end
+
+	local function renderFilteredAndHighlightedEditor()
+		renderGeneration = renderGeneration + 1
+		local currentGen = renderGeneration
+
+		for _, child in ipairs(codeScroll:GetChildren()) do
+			if child:IsA("TextButton") then
+				child:Destroy()
+			end
+		end
+		for _, child in ipairs(hitBar:GetChildren()) do
+			if child:IsA("TextButton") then
+				child:Destroy()
+			end
+		end
+
+		lineRowButtons = {}
+		visibleLineIndices = {}
+		searchMatches = {}
+		activeMatchIdx = 0
+		matchCountLbl.Text = "0/0"
+
+		local rawQuery = tostring(searchBox.Text or "")
+		local queryLower = rawQuery:lower()
+		local isFilteringActive = (keywordFilterEnabled and queryLower ~= "")
+
+		local matchedOriginalLines = {}
+		for origIdx, lineTxt in ipairs(codeLines) do
+			if isFilteringActive then
+				if lineTxt:lower():find(queryLower, 1, true) ~= nil then
+					table.insert(matchedOriginalLines, origIdx)
+				end
+			else
+				table.insert(matchedOriginalLines, origIdx)
+			end
+		end
+
+		local totalMatchedCount = #matchedOriginalLines
+		local truncatedNote = (totalMatchedCount > MAX_RENDER_LINES)
+		local renderLimit = math.min(totalMatchedCount, MAX_RENDER_LINES)
+		local maxLen = 48
+		for i = 1, renderLimit do
+			local origIdx = matchedOriginalLines[i]
+			visibleLineIndices[i] = origIdx
+			local l = #(codeLines[origIdx] or "")
+			if l > maxLen then maxLen = l end
+		end
+		local rowWidth = math.max(820, maxLen * 8 + 70)
+
+		local totalChipWidth = 0
+		if queryLower ~= "" then
+			for visibleIdx = 1, renderLimit do
+				local origIdx = visibleLineIndices[visibleIdx]
+				local lineTxt = codeLines[origIdx] or ""
+				local searchFrom = 1
+				while true do
+					local sPos, ePos = lineTxt:lower():find(queryLower, searchFrom, true)
+					if not sPos then break end
+					table.insert(searchMatches, { visibleRow = visibleIdx, origLine = origIdx, col = sPos, text = lineTxt })
+					local mIdx = #searchMatches
+
+					if mIdx <= 80 then
+						local chip = Instance.new("TextButton")
+						local preview = lineTxt:gsub("^%s+", "")
+						if #preview > 22 then preview = preview:sub(1, 20) .. ".." end
+						chip.Size = UDim2.fromOffset(146, 20)
+						chip.Position = UDim2.fromOffset(0, 2)
+						chip.BackgroundColor3 = Color3.fromRGB(50, 60, 82)
+						chip.TextColor3 = Color3.fromRGB(255, 225, 65)
+						chip.Font = Enum.Font.Code
+						chip.TextSize = 10
+						chip.Text = "D" .. tostring(origIdx) .. ": " .. preview
+						chip.BorderSizePixel = 0
+						chip.Parent = hitBar
+						Instance.new("UICorner", chip).CornerRadius = UDim.new(0, 5)
+						totalChipWidth = totalChipWidth + 151
+
+						chip.MouseButton1Click:Connect(function()
+							playButtonClickSound()
+							jumpToMatch(mIdx)
+						end)
+					end
+					searchFrom = (ePos or sPos) + 1
+				end
+			end
+		end
+		hitBar.CanvasSize = UDim2.fromOffset(math.max(120, totalChipWidth + 10), 24)
+
+		local totalHeight = math.max(380, renderLimit * LINE_ROW_HEIGHT + 24)
+		codeScroll.CanvasSize = UDim2.fromOffset(rowWidth + 20, totalHeight)
+
+		task.spawn(function()
+			for visibleIdx = 1, renderLimit do
+				if renderGeneration ~= currentGen or not codeScroll.Parent then
+					return
+				end
+				local origIdx = visibleLineIndices[visibleIdx]
+				local lineTxt = codeLines[origIdx] or ""
+
+				local rowBtn = Instance.new("TextButton")
+				rowBtn.Name = "VisRow_" .. tostring(visibleIdx)
+				rowBtn.Size = UDim2.fromOffset(rowWidth, LINE_ROW_HEIGHT)
+				rowBtn.Position = UDim2.fromOffset(4, (visibleIdx - 1) * LINE_ROW_HEIGHT + 4)
+				rowBtn.BackgroundColor3 = (visibleIdx % 2 == 0) and Color3.fromRGB(16, 20, 29) or Color3.fromRGB(12, 15, 23)
+				rowBtn.BorderSizePixel = 0
+				rowBtn.RichText = true
+				rowBtn.Text = escapeRichText(lineTxt)
+				rowBtn.TextColor3 = lineTxt:match("^%s*%-%-") and Color3.fromRGB(125, 155, 140) or Color3.fromRGB(226, 236, 250)
+				rowBtn.Font = Enum.Font.Code
+				rowBtn.TextSize = 11
+				rowBtn.TextXAlignment = Enum.TextXAlignment.Left
+				rowBtn.AutoButtonColor = false
+				rowBtn.Parent = codeScroll
+				lineRowButtons[visibleIdx] = rowBtn
+
+				local capturedOrigIdx = origIdx
+				rowBtn.MouseButton1Click:Connect(function()
+					playButtonClickSound()
+					openSingleLineEditor(capturedOrigIdx)
+				end)
+
+				if visibleIdx % 90 == 0 then
+					task.wait()
+				end
+			end
+
+			if renderGeneration == currentGen then
+				if #searchMatches > 0 then
+					jumpToMatch(1)
+				else
+					matchCountLbl.Text = "0/0"
+					refreshWordHighlightsOnly()
+				end
+			end
+		end)
+
+		if queryLower ~= "" and isFilteringActive then
+			leftHeaderLbl.Text = string.format("⚡ Lọc \"%s\": %d dòng (Gốc đủ %d)", rawQuery, totalMatchedCount, #codeLines)
+			statusBanner.TextColor3 = Color3.fromRGB(255, 222, 105)
+			statusBanner.Text = string.format("Lọc %d/%d dòng • Chép đủ 100%%", totalMatchedCount, #codeLines)
+		elseif truncatedNote then
+			leftHeaderLbl.Text = string.format("📝 Hiện %d/%d dòng (Gõ từ khóa để lọc nhanh)", renderLimit, #codeLines)
+			statusBanner.TextColor3 = Color3.fromRGB(175, 225, 205)
+			statusBanner.Text = string.format("Tổng: %d mục | %s", totalCapturedCount(), scanActive and "Đang quét..." or "Đã dừng")
+		else
+			leftHeaderLbl.Text = "📝 Code Editor (Chạm dòng có dấu = để đổi chữ)"
+			statusBanner.TextColor3 = Color3.fromRGB(185, 225, 205)
+			statusBanner.Text = string.format("Tổng: %d mục | %s", totalCapturedCount(), scanActive and "Đang quét..." or "Đã dừng")
+		end
+	end
+
+	local function setCodeFromRawString(rawText, resetHist)
+		codeLines = {}
+		for line in (tostring(rawText or "") .. "\n"):gmatch("([^\r\n]*)\r?\n") do
+			table.insert(codeLines, line)
+		end
+		if resetHist then
+			resetHistoryWithLines(codeLines)
+		end
+		renderFilteredAndHighlightedEditor()
+	end
+
+	local function loadScriptIntoEditor(resetHist)
+		setCodeFromRawString(buildEasyRunnableScript(), resetHist ~= false)
+	end
+
+	onDataBatchAdded = function()
+		if manualPaused or not scanActive then
+			return
+		end
+		if not lineEditModal.Visible then
+			loadScriptIntoEditor(true)
+		end
+	end
+
+	local function openAllInOneStudioWithSplash()
+		splashToken = splashToken + 1
+		local currentToken = splashToken
+
+		multiLoadModal.Visible = false
+		discordModal.Visible = false
+		local countNow = totalCapturedCount()
+		splashMetaLbl.Text = tostring(countNow) .. " mục • Bắt Discord & Loadstring Đa Script"
+		splashBarFill.Size = UDim2.new(0, 0, 1, 0)
+		splashOverlay.BackgroundTransparency = 0
+		splashOverlay.Visible = true
+		splashCard.Position = UDim2.new(0.5, -156, 0.5, -45)
+
+		studio.Position = UDim2.new(0.025, 0, 0.11, 0)
+		studio.Visible = true
+		circleStroke.Color = Color3.fromRGB(95, 225, 145)
+
+		pcall(function()
+			TweenService:Create(studio, TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+				Position = STUDIO_OPEN_POS,
+			}):Play()
+			TweenService:Create(splashCard, TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+				Position = UDim2.new(0.5, -156, 0.5, -63),
+			}):Play()
+			TweenService:Create(splashBarFill, TweenInfo.new(SPLASH_HOLD_SECONDS, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+				Size = UDim2.new(1, 0, 1, 0),
+			}):Play()
+		end)
+
+		task.delay(SPLASH_HOLD_SECONDS, function()
+			if splashToken ~= currentToken or not studio.Visible then
+				return
+			end
+			pcall(function()
+				local fadeTween = TweenService:Create(splashOverlay, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+					BackgroundTransparency = 1,
+				})
+				fadeTween:Play()
+				fadeTween.Completed:Connect(function()
+					if splashToken == currentToken then
+						splashOverlay.Visible = false
+					end
+				end)
+			end)
+		end)
+	end
+
+	onStateUpdated = function(total, isScanning, hasTarget)
+		if badgeLbl and badgeLbl.Parent then
+			badgeLbl.Text = tostring(total)
+		end
+		discordQuickBadgeBtn.Text = "💬 Chép Discord (" .. tostring(#CAPTURED.DISCORD) .. ")"
+		if toggleScanBtn and toggleScanBtn.Parent then
+			if isScanning and not manualPaused then
+				toggleScanBtn.Text = "⏸ Dừng"
+				toggleScanBtn.BackgroundColor3 = Color3.fromRGB(42, 168, 98)
+			else
+				toggleScanBtn.Text = "🔄 Quét"
+				toggleScanBtn.BackgroundColor3 = hasTarget and Color3.fromRGB(195, 88, 58) or Color3.fromRGB(58, 112, 168)
+			end
+		end
+		if statusBanner and statusBanner.Parent and tostring(searchBox.Text or "") == "" then
+			statusBanner.Text = string.format("Tổng: %d mục | %s", total, (isScanning and not manualPaused) and "Đang quét..." or "Đã dừng")
+		end
+	end
+
+	toggleScanBtn.MouseButton1Click:Connect(function()
+		if scanActive and not manualPaused then
+			stopScanningImmediately(true)
+			statusBanner.TextColor3 = Color3.fromRGB(255, 195, 105)
+			statusBanner.Text = "⏸ Đã tạm dừng quét!"
+		else
+			snapshotAllExistingContainers()
+			rescanAllNewScreenGuisNow(true)
+			statusBanner.TextColor3 = Color3.fromRGB(115, 235, 165)
+			statusBanner.Text = "🔄 Đang quét các UI script mới..."
+		end
+	end)
+
+	resetBtn.MouseButton1Click:Connect(function()
+		searchBox.Text = ""
+		matchCountLbl.Text = "0/0"
+		resetCapturedData()
+		loadScriptIntoEditor(true)
+		statusBanner.TextColor3 = Color3.fromRGB(255, 185, 125)
+		statusBanner.Text = "🗑️ Đã xóa sạch dữ liệu cũ! Load script mới để quét."
+	end)
+
+	topCopyBtn.MouseButton1Click:Connect(function()
+		syncOverlayConfigFromLines()
+		local fullText = getFullEditedCode()
+		if copyTextToClipboardSafe(fullText, string.format("📋 Đã sao chép đủ 100%% (%d dòng)!", #codeLines)) then
+			topCopyBtn.Text = "✅ Xong"
+			task.delay(1.1, function()
+				if topCopyBtn and topCopyBtn.Parent then
+					topCopyBtn.Text = "📋 Chép"
+				end
+			end)
+		end
+	end)
+
+	local function triggerDiscordCopyOrOpen()
+		if #CAPTURED.DISCORD == 1 then
+			local oneLink = tostring(CAPTURED.DISCORD[1].value or "")
+			copyTextToClipboardSafe(oneLink, "💬 Đã chép link Discord: " .. oneLink)
+			return
+		end
+		multiLoadModal.Visible = false
+		lineEditModal.Visible = false
+		refreshDiscordModalList()
+		discordModal.Visible = not discordModal.Visible
+	end
+
+	copyDiscordBtn.MouseButton1Click:Connect(triggerDiscordCopyOrOpen)
+	discordQuickBadgeBtn.MouseButton1Click:Connect(triggerDiscordCopyOrOpen)
+	dcCloseBtn.MouseButton1Click:Connect(function()
+		discordModal.Visible = false
+	end)
+
+	loadOtherBtn.MouseButton1Click:Connect(function()
+		discordModal.Visible = false
+		lineEditModal.Visible = false
+		mlStatusLbl.TextColor3 = Color3.fromRGB(155, 225, 185)
+		mlStatusLbl.Text = "Tự động bắt chữ, ảnh, link Discord của từng script bạn chạy."
+		multiLoadModal.Visible = not multiLoadModal.Visible
+		if multiLoadModal.Visible then
+			mlBox:CaptureFocus()
+		end
+	end)
+
+	mlCloseBtn.MouseButton1Click:Connect(function()
+		multiLoadModal.Visible = false
+	end)
+
+	mlRunCleanBtn.MouseButton1Click:Connect(function()
+		searchBox.Text = ""
+		matchCountLbl.Text = "0/0"
+		resetCapturedData()
+		loadScriptIntoEditor(true)
+		local ok, msg = executeExternalScriptInput(mlBox.Text, true)
+		mlStatusLbl.TextColor3 = ok and Color3.fromRGB(115, 240, 155) or Color3.fromRGB(255, 120, 120)
+		mlStatusLbl.Text = msg
+		if ok then
+			task.delay(0.5, function()
+				if multiLoadModal then multiLoadModal.Visible = false end
+			end)
+		end
+	end)
+
+	mlRunAddBtn.MouseButton1Click:Connect(function()
+		local ok, msg = executeExternalScriptInput(mlBox.Text, true)
+		mlStatusLbl.TextColor3 = ok and Color3.fromRGB(115, 240, 155) or Color3.fromRGB(255, 120, 120)
+		mlStatusLbl.Text = msg
+		if ok then
+			task.delay(0.5, function()
+				if multiLoadModal then multiLoadModal.Visible = false end
+			end)
+		end
+	end)
+
+	filterModeBtn.MouseButton1Click:Connect(function()
+		keywordFilterEnabled = not keywordFilterEnabled
+		if keywordFilterEnabled then
+			filterModeBtn.Text = "⚡ Lọc: BẬT"
+			filterModeBtn.BackgroundColor3 = Color3.fromRGB(235, 165, 38)
+			filterModeBtn.TextColor3 = Color3.fromRGB(18, 22, 32)
+		else
+			filterModeBtn.Text = "🔍 Tìm: BÔI"
+			filterModeBtn.BackgroundColor3 = Color3.fromRGB(56, 72, 108)
+			filterModeBtn.TextColor3 = Color3.fromRGB(235, 242, 255)
+		end
+		renderFilteredAndHighlightedEditor()
+	end)
+
+	leCancelBtn.MouseButton1Click:Connect(function()
+		lineEditModal.Visible = false
+	end)
+
+	leSaveBtn.MouseButton1Click:Connect(function()
+		if not editingLineIdx or not codeLines[editingLineIdx] then
+			lineEditModal.Visible = false
+			return
+		end
+		local oldLine = codeLines[editingLineIdx]
+		local indent = oldLine:match("^(%s*)") or "\t\t"
+		local trailingComment = oldLine:match('%"%s*,%s*(%-%-.*)$')
+		local newVal = tostring(leInputBox.Text or "")
+		local newLine = string.format('%s["%s"] = "%s",%s', indent, escapeLuaStr(editingOrigKey), escapeLuaStr(newVal), trailingComment and (" " .. trailingComment) or "")
+
+		codeLines[editingLineIdx] = newLine
+		if editingSection and editingOrigKey then
+			OVERLAY_CONFIG[editingSection][editingOrigKey] = newVal
+			if editingSection == "IMAGES" or editingSection == "IDS" then
+				imgIdInputBox.Text = newVal
+				runImageInspectorPreview(newVal)
+			end
+		end
+
+		lineEditModal.Visible = false
+		pushHistoryLines(codeLines)
+		renderFilteredAndHighlightedEditor()
+		statusBanner.TextColor3 = Color3.fromRGB(115, 235, 155)
+		statusBanner.Text = "Đã lưu chữ dòng #" .. tostring(editingLineIdx) .. "!"
+	end)
+
+	undoBtn.MouseButton1Click:Connect(function()
+		if historyIdx <= 1 then
+			statusBanner.TextColor3 = Color3.fromRGB(255, 205, 110)
+			statusBanner.Text = "Đang ở trạng thái gốc ban đầu!"
+			return
+		end
+		historyIdx = historyIdx - 1
+		codeLines = cloneLines(historyStack[historyIdx])
+		syncOverlayConfigFromLines()
+		refreshUndoRedoButtons()
+		renderFilteredAndHighlightedEditor()
+		statusBanner.TextColor3 = Color3.fromRGB(145, 215, 255)
+		statusBanner.Text = string.format("↶ Đã quay lại bước %d/%d", historyIdx, #historyStack)
+	end)
+
+	redoBtn.MouseButton1Click:Connect(function()
+		if historyIdx >= #historyStack then
+			statusBanner.TextColor3 = Color3.fromRGB(255, 205, 110)
+			statusBanner.Text = "Không còn bước sửa nào phía sau!"
+			return
+		end
+		historyIdx = historyIdx + 1
+		codeLines = cloneLines(historyStack[historyIdx])
+		syncOverlayConfigFromLines()
+		refreshUndoRedoButtons()
+		renderFilteredAndHighlightedEditor()
+		statusBanner.TextColor3 = Color3.fromRGB(145, 215, 255)
+		statusBanner.Text = string.format("↷ Đã tiến tới bước %d/%d", historyIdx, #historyStack)
+	end)
+
+	runCodeBtn.MouseButton1Click:Connect(function()
+		syncOverlayConfigFromLines()
+		local ok, msg = executeEditedCodeDirectly(getFullEditedCode())
+		if ok then
+			statusBanner.TextColor3 = Color3.fromRGB(105, 240, 145)
+			statusBanner.Text = msg
+		else
+			statusBanner.TextColor3 = Color3.fromRGB(255, 110, 110)
+			statusBanner.Text = msg
+		end
+	end)
+
+	local filterDebounceId = 0
+	searchBox:GetPropertyChangedSignal("Text"):Connect(function()
+		filterDebounceId = filterDebounceId + 1
+		local myId = filterDebounceId
+		if tostring(searchBox.Text or "") == "" then
+			matchCountLbl.Text = "0/0"
+			renderFilteredAndHighlightedEditor()
+			return
+		end
+		task.delay(0.1, function()
+			if myId == filterDebounceId then
+				renderFilteredAndHighlightedEditor()
+			end
+		end)
+	end)
+
+	searchBox.FocusLost:Connect(function()
+		renderFilteredAndHighlightedEditor()
+	end)
+
+	prevMatchBtn.MouseButton1Click:Connect(function()
+		if tostring(searchBox.Text or "") == "" then
+			matchCountLbl.Text = "0/0"
+			return
+		end
+		if #searchMatches == 0 then
+			renderFilteredAndHighlightedEditor()
+		end
+		jumpToMatch(activeMatchIdx - 1)
+	end)
+
+	nextMatchBtn.MouseButton1Click:Connect(function()
+		if tostring(searchBox.Text or "") == "" then
+			matchCountLbl.Text = "0/0"
+			return
+		end
+		if #searchMatches == 0 then
+			renderFilteredAndHighlightedEditor()
+		end
+		jumpToMatch(activeMatchIdx + 1)
+	end)
+
+	clearSearchBtn.MouseButton1Click:Connect(function()
+		filterDebounceId = filterDebounceId + 1
+		searchBox.Text = ""
+		matchCountLbl.Text = "0/0"
+		renderFilteredAndHighlightedEditor()
+	end)
+
+	closeBtn.MouseButton1Click:Connect(function()
+		splashToken = splashToken + 1
+		splashOverlay.Visible = false
+		multiLoadModal.Visible = false
+		discordModal.Visible = false
+		lineEditModal.Visible = false
+		studio.Visible = false
+		circleStroke.Color = Color3.fromRGB(255, 200, 55)
+	end)
+
+	attachClickSoundToAllButtons(sg)
+
+	-- =================================================================
+	-- KÉO THẢ NÚT TRÒN & KÉO CỬA SỔ
+	-- =================================================================
+	local circleDragging, circleDragStart, circleStartPos, circleMoved = false, nil, nil, false
+	circleBtn.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			circleDragging = true
+			circleMoved = false
+			circleDragStart = input.Position
+			circleStartPos = circleBtn.Position
+		end
+	end)
+
+	local winDragging, winDragStart, winStartPos = false, nil, nil
+	topBar.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			winDragging = true
+			winDragStart = input.Position
+			winStartPos = studio.Position
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseMovement then
+			if circleDragging then
+				local delta = input.Position - circleDragStart
+				if delta.Magnitude > 8 then circleMoved = true end
+				circleBtn.Position = UDim2.new(
+					circleStartPos.X.Scale,
+					circleStartPos.X.Offset + delta.X,
+					circleStartPos.Y.Scale,
+					circleStartPos.Y.Offset + delta.Y
+				)
+			elseif winDragging then
+				local delta = input.Position - winDragStart
+				studio.Position = UDim2.new(
+					winStartPos.X.Scale,
+					winStartPos.X.Offset + delta.X,
+					winStartPos.Y.Scale,
+					winStartPos.Y.Offset + delta.Y
+				)
+			end
+		end
+	end)
+
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			if circleDragging then
+				circleDragging = false
+				if not circleMoved then
+					playButtonClickSound()
+					if not studio.Visible then
+						if #codeLines == 0 then
+							loadScriptIntoEditor(true)
+						end
+						openAllInOneStudioWithSplash()
+					else
+						splashToken = splashToken + 1
+						splashOverlay.Visible = false
+						multiLoadModal.Visible = false
+						discordModal.Visible = false
+						lineEditModal.Visible = false
+						studio.Visible = false
+						circleStroke.Color = Color3.fromRGB(255, 200, 55)
+					end
+				end
+			end
+			if winDragging then
+				winDragging = false
+			end
+		end
+	end)
+end
+
+createAllInOneStudioUI()
