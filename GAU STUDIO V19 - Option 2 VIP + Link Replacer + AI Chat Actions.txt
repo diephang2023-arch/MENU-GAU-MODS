@@ -1,0 +1,1741 @@
+--[[ ============================================================================
+     GAU STUDIO V19 - OPTION 2 VIP UI + GOOGLE AI STUDIO (GEMINI ONLINE)
+     - Giao diện Option 2 VIP: nền slate tối (#0E131A), điểm nhấn xanh ngọc lục
+       bảo (#10B981 / #34D399), thanh điều hướng dọc bên trái, chuyển đổi
+       Ngang / Dọc, thẻ xem trước ảnh + dòng code/vị trí kèm nút [ID] & [Code].
+     - Cấu hình Google AI Studio đặt ngay gần đầu file để dễ thay đổi:
+       + GEMINI_API_KEY
+       + GEMINI_MODEL = "gemini-flash-latest"
+     - Nâng cấp đầy đủ:
+       + Tab 1 (Code & AI): sửa code tay trực tiếp + [🔍 Quét Link/UI] nhận diện
+         văn bản, link Discord & link nút bấm load script (HttpGet/loadstring)
+         để thay thành link của bạn + [🤖 Hỏi AI] + [💾 Lưu] vào
+         `AI GAU MODS STUDIO/<tên>.txt` + [📤 Xuất delta/].
+       + Tab 2 (Quét Ảnh): xem trước live khi gõ ID + quét toàn bộ ID ảnh kèm
+         khung xem trước & nút chép nhanh [ID] và [Code].
+       + Tab 3 (Gemini AI): đổi/chọn model + [🔌 Test API] + khung chat AI,
+         cuối mỗi câu trả lời của AI có sẵn 2 nút [Sao chép] và [Lưu] (lưu thẳng
+         hoặc đặt tên vào `AI GAU MODS STUDIO/<tên>.txt`).
+============================================================================ ]]
+
+-- ============================================================================
+-- CẤU HÌNH GOOGLE AI STUDIO & LINK CÁ NHÂN (ĐẶT GẦN ĐẦU ĐỂ DỄ SỬA)
+-- ============================================================================
+local GEMINI_API_KEY    = "AQ.Ab8RN6JJDBcEkqqg-C87DZIC8L-zL28lJG57Qxv1IJSAzop_jA"
+local GEMINI_MODEL      = "gemini-flash-latest"
+local GEMINI_BASE_URL   = "https://generativelanguage.googleapis.com/v1beta/models"
+local GEMINI_CODE_TEMP  = 0.15
+local GEMINI_CHAT_TEMP  = 0.50
+local GEMINI_MAX_TOKENS = 4096
+
+-- Bảng thay thế link nhanh (tùy chọn): điền ["LINK_CU"] = "LINK_CUA_BAN"
+local CUSTOM_LINK_MAP = {
+	-- ["https://discord.gg/link_cu"] = "https://discord.gg/link_cua_ban",
+	-- ["https://raw.githubusercontent.com/old/script.lua"] = "https://raw.githubusercontent.com/gau/script.lua",
+}
+-- ============================================================================
+
+local HttpService = game:GetService("HttpService")
+local CoreGui = game:GetService("CoreGui")
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local ContentProvider = game:GetService("ContentProvider")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+
+local STUDIO_GUI_NAME = "GauStudioV19_Option2Gui"
+local AI_SAVE_FOLDER = "AI GAU MODS STUDIO"
+local DEFAULT_PREVIEW_ID = "rbxassetid://84033903679356"
+
+local PRESET_MODELS = {
+	"gemini-flash-latest",
+	"gemini-2.5-flash",
+	"gemma-3-27b-it",
+}
+
+-- ============================================================================
+-- 1. MODULE GOOGLE AI STUDIO (GEMINI ONLINE - CHUẨN :generateContent)
+-- ============================================================================
+local GauGemini = {}
+
+GauGemini.CodeSystemPrompt = [[
+Bạn là chuyên gia lập trình Roblox Lua (Luau) cho mobile executor (Delta).
+NHIỆM VỤ: Chỉnh sửa đoạn code Lua được cung cấp theo đúng yêu cầu của người dùng.
+
+QUY TẮC BẮT BUỘC:
+1. CHỈ trả về DUY NHẤT mã nguồn Lua hoàn chỉnh sau khi sửa. KHÔNG giải thích, KHÔNG lời chào, KHÔNG dùng khối markdown ```lua hoặc ```.
+2. GIỮ NGUYÊN 100% cấu trúc gốc, tên biến, tên hàm, đường dẫn Instance, thuộc tính UI, thứ tự bảng và các đoạn code không liên quan tới yêu cầu sửa.
+3. TUYỆT ĐỐI KHÔNG rút gọn code bằng bình luận kiểu "-- giữ nguyên phần còn lại" hoặc "...". Phải xuất đầy đủ toàn bộ đoạn code đầu vào đã chỉnh sửa.
+4. Kiểm tra chặt chẽ cú pháp Luau: đóng đủ cặp end, ), }, ], dấu nháy chuỗi, và giữ nguyên định dạng bảng ["CŨ"] = "MỚI", -- [VỊ TRÍ] nếu có.
+]]
+
+GauGemini.ChatSystemPrompt = [[
+Bạn là trợ lý kỹ thuật Roblox Lua (Luau) tích hợp trong GAU STUDIO chạy trên Delta mobile.
+Trả lời bằng tiếng Việt ngắn gọn, rõ ràng, chuẩn cú pháp Luau, tập trung vào giải pháp thực tế trên mobile executor.
+]]
+
+local function getHttpReq()
+	if type(request) == "function" then return request end
+	if type(http_request) == "function" then return http_request end
+	if syn and type(syn.request) == "function" then return syn.request end
+	if http and type(http.request) == "function" then return http.request end
+	return nil
+end
+
+local function stripCodeFences(text)
+	if type(text) ~= "string" then return "" end
+	local cleaned = text:gsub("^%s*```[lL]?[uU]?[aA]?%s*\n?", "")
+	cleaned = cleaned:gsub("\n?```%s*$", "")
+	return cleaned
+end
+
+function GauGemini.Ask(promptText, opts)
+	opts = opts or {}
+	local apiKey = ((opts.apiKey ~= nil and opts.apiKey) or GEMINI_API_KEY or ""):match("^%s*(.-)%s*$")
+	local model = ((opts.model ~= nil and opts.model) or GEMINI_MODEL or "gemini-flash-latest"):match("^%s*(.-)%s*$")
+	local isCodeMode = opts.isCodeMode == true
+
+	local reqFn = getHttpReq()
+	if not reqFn then
+		return false, "Executor không hỗ trợ hàm HTTP request.", 0
+	end
+	if apiKey == "" then
+		return false, "Chưa cấu hình GEMINI_API_KEY ở đầu file.", 0
+	end
+	if model == "" then
+		return false, "Chưa cấu hình GEMINI_MODEL.", 0
+	end
+
+	local sysPrompt = isCodeMode and GauGemini.CodeSystemPrompt or GauGemini.ChatSystemPrompt
+	local userText = tostring(promptText or "")
+	if isCodeMode and opts.sourceCode and tostring(opts.sourceCode) ~= "" then
+		userText = "CODE GỐC:\n" .. tostring(opts.sourceCode) .. "\n\nYÊU CẦU SỬA:\n" .. userText
+	end
+
+	local url = string.format(
+		"%s/%s:generateContent?key=%s",
+		GEMINI_BASE_URL,
+		HttpService:UrlEncode(model),
+		HttpService:UrlEncode(apiKey)
+	)
+
+	local payload = {
+		systemInstruction = {
+			parts = { { text = sysPrompt } },
+		},
+		contents = {
+			{
+				role = "user",
+				parts = { { text = userText } },
+			},
+		},
+		generationConfig = {
+			temperature = isCodeMode and GEMINI_CODE_TEMP or GEMINI_CHAT_TEMP,
+			maxOutputTokens = opts.maxTokens or GEMINI_MAX_TOKENS,
+		},
+	}
+
+	local t0 = os.clock()
+	local ok, res = pcall(function()
+		return reqFn({
+			Url = url,
+			Method = "POST",
+			Headers = {
+				["Content-Type"] = "application/json",
+				["X-goog-api-key"] = apiKey,
+			},
+			Body = HttpService:JSONEncode(payload),
+		})
+	end)
+	local ms = math.floor((os.clock() - t0) * 1000)
+
+	if not ok or type(res) ~= "table" then
+		return false, "Lỗi mạng / HTTP: " .. tostring(res), ms
+	end
+
+	local statusCode = tonumber(res.StatusCode) or 0
+	local rawBody = tostring(res.Body or "")
+	if statusCode < 200 or statusCode >= 300 then
+		return false, string.format("HTTP %d (%dms): %s", statusCode, ms, rawBody:sub(1, 160)), ms
+	end
+
+	local decodedOk, decoded = pcall(function()
+		return HttpService:JSONDecode(rawBody)
+	end)
+	local replyText = decodedOk and type(decoded) == "table"
+		and decoded.candidates and decoded.candidates[1]
+		and decoded.candidates[1].content and decoded.candidates[1].content.parts
+		and decoded.candidates[1].content.parts[1]
+		and decoded.candidates[1].content.parts[1].text
+
+	if type(replyText) ~= "string" or replyText == "" then
+		return false, "Phản hồi Gemini rỗng.", ms
+	end
+
+	if isCodeMode then
+		replyText = stripCodeFences(replyText)
+	end
+
+	return true, replyText, ms
+end
+
+function GauGemini.Test(callback)
+	task.spawn(function()
+		local ok, reply, ms = GauGemini.Ask("Trả lời đúng 1 từ: OK", {
+			isCodeMode = false,
+			maxTokens = 16,
+		})
+		if type(callback) == "function" then
+			callback(ok, reply, ms)
+		end
+	end)
+end
+
+-- ============================================================================
+-- 2. HỆ THỐNG FILE, QUÉT VĂN BẢN, LINK DISCORD / NÚT LOAD SCRIPT & ẢNH
+-- ============================================================================
+local function copyToClipboard(txt)
+	local clipFn = setclipboard or toclipboard
+	if type(clipFn) == "function" then
+		return pcall(clipFn, tostring(txt or ""))
+	end
+	return false
+end
+
+local function ensureFolder(folderName)
+	if type(makefolder) ~= "function" then return end
+	pcall(function()
+		if type(isfolder) == "function" then
+			if not isfolder(folderName) then
+				makefolder(folderName)
+			end
+		else
+			makefolder(folderName)
+		end
+	end)
+end
+
+local function sanitizeFileName(rawFileName, fallbackPrefix)
+	local clean = tostring(rawFileName or ""):match("^%s*(.-)%s*$"):gsub('[\\/:*?"<>|]', "_")
+	if clean == "" then
+		clean = (fallbackPrefix or "gau_mod_") .. tostring(os.time())
+	end
+	if not clean:lower():match("%.txt$") then
+		clean = clean .. ".txt"
+	end
+	return clean
+end
+
+local function writeTextFile(folderName, rawFileName, contentStr)
+	local writer = writefile or (syn and syn.write_file) or filewrite
+	if type(writer) ~= "function" then
+		return false, "Executor không hỗ trợ writefile."
+	end
+	local clean = sanitizeFileName(rawFileName, "gau_mod_")
+	if folderName and folderName ~= "" then
+		ensureFolder(folderName)
+	end
+	local fullPath = (folderName and folderName ~= "") and (folderName .. "/" .. clean) or clean
+	local ok, err = pcall(function()
+		writer(fullPath, tostring(contentStr or ""))
+	end)
+	if ok then
+		return true, "Đã lưu: " .. fullPath
+	end
+	return false, "Lỗi ghi file: " .. tostring(err)
+end
+
+local function saveToAiGauModsStudio(rawFileName, contentStr)
+	return writeTextFile(AI_SAVE_FOLDER, rawFileName, contentStr)
+end
+
+local function normalizeAssetUri(raw)
+	local s = tostring(raw or ""):match("^%s*(.-)%s*$")
+	if s == "" then return nil, nil end
+	if s:match("^rbxassetid://") or s:match("^rbxasset://") or s:match("^https?://") then
+		local digits = s:match("(%d%d%d%d%d+)")
+		return s, digits or s
+	end
+	local digits = s:match("(%d%d%d%d%d+)")
+	if digits then
+		return "rbxassetid://" .. digits, digits
+	end
+	return s, s
+end
+
+local function isOwnGui(inst)
+	local cur = inst
+	while cur do
+		if cur.Name == STUDIO_GUI_NAME then
+			return true
+		end
+		cur = cur.Parent
+	end
+	return false
+end
+
+local function extractUrls(str)
+	local urls = {}
+	local seen = {}
+	for u in tostring(str or ""):gmatch("https?://[%w%-%._~:/?#%[%]@!$&'%()*+,;=]+") do
+		local cleanUrl = u:gsub("[\"')%],;]+$", "")
+		if cleanUrl ~= "" and not seen[cleanUrl] then
+			seen[cleanUrl] = true
+			table.insert(urls, cleanUrl)
+		end
+	end
+	return urls
+end
+
+local function classifyLink(url, contextText, inst)
+	local lowerUrl = tostring(url or ""):lower()
+	local lowerCtx = tostring(contextText or ""):lower()
+
+	if lowerUrl:find("discord.gg", 1, true) or lowerUrl:find("discord.com", 1, true) or lowerCtx:find("discord", 1, true) then
+		return "DISCORD_LINK"
+	end
+	if lowerCtx:find("httpget", 1, true)
+		or lowerCtx:find("loadstring", 1, true)
+		or lowerCtx:find("getasync", 1, true)
+		or lowerCtx:find("request", 1, true)
+		or lowerUrl:find("%.lua")
+		or lowerUrl:find("raw.githubusercontent", 1, true)
+		or lowerUrl:find("pastebin", 1, true) then
+		return "LOAD_SCRIPT_LINK"
+	end
+	if inst and (inst:IsA("TextButton") or inst:IsA("ImageButton")) then
+		return "BUTTON_LINK"
+	end
+	return "TEXT_LINK"
+end
+
+local function plainReplaceAll(sourceStr, targetStr, replStr)
+	local s = tostring(sourceStr or "")
+	local target = tostring(targetStr or "")
+	local repl = tostring(replStr or "")
+	if target == "" or target == repl then
+		return s, 0
+	end
+	local out = {}
+	local init = 1
+	local count = 0
+	while true do
+		local i, j = s:find(target, init, true)
+		if not i then
+			table.insert(out, s:sub(init))
+			break
+		end
+		table.insert(out, s:sub(init, i - 1))
+		table.insert(out, repl)
+		count += 1
+		init = j + 1
+	end
+	return table.concat(out), count
+end
+
+-- Quét toàn bộ văn bản UI + Link Discord + Link nút bấm / load script
+local function scanTextAndLinks(sourceScriptText)
+	local entries = {}
+	local seen = {}
+	local idx = 0
+
+	local function pushEntry(kind, loc, oldVal)
+		local oldStr = tostring(oldVal or "")
+		if oldStr == "" then return end
+		local key = kind .. "|" .. oldStr .. "|" .. tostring(loc)
+		if seen[key] then return end
+		seen[key] = true
+		idx += 1
+		table.insert(entries, {
+			id = string.format("E%04d", idx),
+			kind = kind,
+			loc = tostring(loc),
+			oldVal = oldStr,
+			newVal = CUSTOM_LINK_MAP[oldStr] or oldStr,
+		})
+	end
+
+	local roots = {}
+	if gethui then pcall(function() table.insert(roots, gethui()) end) end
+	table.insert(roots, CoreGui)
+	if not PlayerGui and LocalPlayer then
+		PlayerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	end
+	if PlayerGui then table.insert(roots, PlayerGui) end
+
+	for _, root in ipairs(roots) do
+		pcall(function()
+			for _, inst in ipairs(root:GetDescendants()) do
+				if not isOwnGui(inst) then
+					if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then
+						local txt = tostring(inst.Text or "")
+						if txt:match("%S") and #txt <= 400 then
+							local urls = extractUrls(txt)
+							if #urls > 0 then
+								for _, u in ipairs(urls) do
+									pushEntry(classifyLink(u, txt, inst), inst:GetFullName(), u)
+								end
+							else
+								pushEntry("UI_TEXT", inst:GetFullName(), txt)
+							end
+						end
+					elseif inst:IsA("StringValue") then
+						local val = tostring(inst.Value or "")
+						for _, u in ipairs(extractUrls(val)) do
+							pushEntry(classifyLink(u, val, inst), inst:GetFullName(), u)
+						end
+					end
+				end
+			end
+		end)
+	end
+
+	if type(sourceScriptText) == "string" and sourceScriptText ~= "" then
+		local lineNo = 0
+		for line in (sourceScriptText .. "\n"):gmatch("(.-)\n") do
+			lineNo += 1
+			for _, u in ipairs(extractUrls(line)) do
+				pushEntry(classifyLink(u, line, nil), "Script Line #" .. tostring(lineNo), u)
+			end
+		end
+	end
+
+	return entries
+end
+
+local function buildExportScript(entries, sourceCode)
+	local lines = {
+		"--[[ GAU STUDIO V19 EXPORT (100% DỮ LIỆU GỐC | VĂN BẢN + LINK DISCORD + LINK LOAD SCRIPT) ]]",
+		"local TARGET_REPLACEMENTS = {",
+	}
+	for _, item in ipairs(entries or {}) do
+		local escOld = tostring(item.oldVal or ""):gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\n", "\\n")
+		local escNew = tostring(item.newVal or ""):gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\n", "\\n")
+		local escLoc = tostring(item.loc or ""):gsub("\n", " ")
+		local tag = tostring(item.kind or "ITEM") .. " | " .. tostring(item.id or "")
+		table.insert(lines, string.format('\t["%s"] = "%s", -- [%s | %s]', escOld, escNew, tag, escLoc))
+	end
+	table.insert(lines, "}")
+	if sourceCode and tostring(sourceCode):match("%S") then
+		table.insert(lines, "")
+		table.insert(lines, "--[[ CODE LÀM VIỆC HIỆN TẠI")
+		table.insert(lines, tostring(sourceCode))
+		table.insert(lines, "]]")
+	end
+	return table.concat(lines, "\n")
+end
+
+local function scanImageAssets(codeText)
+	local list = {}
+	local seen = {}
+
+	local function pushItem(rawUri, locStr, snippetStr)
+		local uri, shortId = normalizeAssetUri(rawUri)
+		if not uri then return end
+		local key = uri .. "|" .. tostring(locStr) .. "|" .. tostring(snippetStr)
+		if seen[key] then return end
+		seen[key] = true
+		table.insert(list, {
+			id = shortId or uri,
+			asset = uri,
+			loc = tostring(locStr),
+			codeLine = tostring(snippetStr),
+		})
+	end
+
+	local roots = {}
+	if gethui then pcall(function() table.insert(roots, gethui()) end) end
+	table.insert(roots, CoreGui)
+	if not PlayerGui and LocalPlayer then
+		PlayerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	end
+	if PlayerGui then table.insert(roots, PlayerGui) end
+
+	for _, root in ipairs(roots) do
+		pcall(function()
+			for _, inst in ipairs(root:GetDescendants()) do
+				if not isOwnGui(inst) then
+					if inst:IsA("ImageLabel") or inst:IsA("ImageButton") then
+						if tostring(inst.Image or "") ~= "" then
+							local uri = normalizeAssetUri(inst.Image)
+							if uri then
+								pushItem(uri, inst:GetFullName(), string.format('%s.Image = "%s"', inst.Name, uri))
+							end
+						end
+					elseif inst:IsA("Decal") or inst:IsA("Texture") then
+						if tostring(inst.Texture or "") ~= "" then
+							local uri = normalizeAssetUri(inst.Texture)
+							if uri then
+								pushItem(uri, inst:GetFullName(), string.format('%s.Texture = "%s"', inst.Name, uri))
+							end
+						end
+					end
+				end
+			end
+		end)
+	end
+
+	for rawId in tostring(codeText or ""):gmatch("rbxassetid://(%d+)") do
+		local uri = "rbxassetid://" .. rawId
+		pushItem(uri, "Code Editor", string.format('Image = "%s"', uri))
+	end
+
+	return list
+end
+
+-- ============================================================================
+-- 3. GIAO DIỆN OPTION 2 VIP (NỀN SLATE TỐI + ĐIỂM NHẤN XANH NGỌC LỤC BẢO)
+-- ============================================================================
+local parentTarget = (gethui and gethui()) or CoreGui
+pcall(function()
+	local old = parentTarget:FindFirstChild(STUDIO_GUI_NAME)
+	if old then old:Destroy() end
+end)
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = STUDIO_GUI_NAME
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+local okParent = pcall(function() screenGui.Parent = parentTarget end)
+if not okParent or not screenGui.Parent then
+	if not PlayerGui and LocalPlayer then
+		PlayerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	end
+	if PlayerGui then screenGui.Parent = PlayerGui end
+end
+
+local COL_BG_DARK     = Color3.fromRGB(14, 19, 26)
+local COL_SIDEBAR     = Color3.fromRGB(11, 15, 21)
+local COL_CARD        = Color3.fromRGB(21, 28, 38)
+local COL_CARD_INNER  = Color3.fromRGB(15, 20, 28)
+local COL_EMERALD     = Color3.fromRGB(16, 185, 129)
+local COL_EMERALD_HI  = Color3.fromRGB(52, 211, 153)
+local COL_TEXT_MAIN   = Color3.fromRGB(241, 245, 249)
+local COL_TEXT_MUTED  = Color3.fromRGB(148, 163, 184)
+local COL_BORDER      = Color3.fromRGB(36, 48, 62)
+
+local function addCorner(inst, px)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, px or 8)
+	c.Parent = inst
+	return c
+end
+
+local function addStroke(inst, color, thickness, trans)
+	local s = Instance.new("UIStroke")
+	s.Color = color or COL_BORDER
+	s.Thickness = thickness or 1
+	s.Transparency = trans or 0.25
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Parent = inst
+	return s
+end
+
+-- Nút nổi kéo thả mở/thu gọn Option 2 VIP
+local togglePill = Instance.new("TextButton")
+togglePill.Name = "GauOption2Toggle"
+togglePill.Size = UDim2.fromOffset(108, 34)
+togglePill.Position = UDim2.new(0.02, 0, 0.14, 0)
+togglePill.BackgroundColor3 = COL_CARD
+togglePill.TextColor3 = COL_EMERALD_HI
+togglePill.Font = Enum.Font.GothamBold
+togglePill.TextSize = 11
+togglePill.Text = "◆ GAU V19"
+togglePill.BorderSizePixel = 0
+togglePill.Active = true
+togglePill.ZIndex = 30
+togglePill.Parent = screenGui
+addCorner(togglePill, 17)
+addStroke(togglePill, COL_EMERALD_HI, 1.3, 0.15)
+
+-- Cửa sổ chính Option 2 VIP
+local isLandscape = true
+local mainWin = Instance.new("Frame")
+mainWin.Name = "GauOption2Window"
+mainWin.Size = UDim2.new(0, 660, 0, 415)
+mainWin.Position = UDim2.new(0.5, -330, 0.5, -207)
+mainWin.BackgroundColor3 = COL_BG_DARK
+mainWin.BorderSizePixel = 0
+mainWin.Active = true
+mainWin.Visible = true
+mainWin.ClipsDescendants = true
+mainWin.Parent = screenGui
+addCorner(mainWin, 12)
+addStroke(mainWin, COL_EMERALD, 1.35, 0.2)
+
+-- Thanh tiêu đề mỏng phía trên
+local topBar = Instance.new("Frame")
+topBar.Name = "TopHeader"
+topBar.Size = UDim2.new(1, 0, 0, 38)
+topBar.Position = UDim2.new(0, 0, 0, 0)
+topBar.BackgroundColor3 = COL_SIDEBAR
+topBar.BorderSizePixel = 0
+topBar.Active = true
+topBar.Parent = mainWin
+
+local topTitle = Instance.new("TextLabel")
+topTitle.Size = UDim2.new(1, -180, 1, 0)
+topTitle.Position = UDim2.fromOffset(14, 0)
+topTitle.BackgroundTransparency = 1
+topTitle.Text = "GAU STUDIO V19  •  OPTION 2 VIP"
+topTitle.TextColor3 = COL_TEXT_MAIN
+topTitle.Font = Enum.Font.GothamBold
+topTitle.TextSize = 12
+topTitle.TextXAlignment = Enum.TextXAlignment.Left
+topTitle.Parent = topBar
+
+local orientBtn = Instance.new("TextButton")
+orientBtn.Size = UDim2.fromOffset(78, 24)
+orientBtn.Position = UDim2.new(1, -124, 0.5, -12)
+orientBtn.BackgroundColor3 = COL_CARD
+orientBtn.TextColor3 = COL_EMERALD_HI
+orientBtn.Font = Enum.Font.GothamBold
+orientBtn.TextSize = 10
+orientBtn.Text = "↔️ Ngang"
+orientBtn.BorderSizePixel = 0
+orientBtn.Parent = topBar
+addCorner(orientBtn, 6)
+addStroke(orientBtn, COL_EMERALD, 1, 0.3)
+
+local hideBtn = Instance.new("TextButton")
+hideBtn.Size = UDim2.fromOffset(34, 24)
+hideBtn.Position = UDim2.new(1, -40, 0.5, -12)
+hideBtn.BackgroundColor3 = Color3.fromRGB(38, 24, 30)
+hideBtn.TextColor3 = Color3.fromRGB(251, 113, 133)
+hideBtn.Font = Enum.Font.GothamBold
+hideBtn.TextSize = 11
+hideBtn.Text = "✕"
+hideBtn.BorderSizePixel = 0
+hideBtn.Parent = topBar
+addCorner(hideBtn, 6)
+addStroke(hideBtn, Color3.fromRGB(244, 63, 94), 1, 0.35)
+
+-- Thanh điều hướng dọc bên trái (Option 2)
+local leftRail = Instance.new("Frame")
+leftRail.Name = "LeftNavRail"
+leftRail.Size = UDim2.new(0, 136, 1, -38)
+leftRail.Position = UDim2.new(0, 0, 0, 38)
+leftRail.BackgroundColor3 = COL_SIDEBAR
+leftRail.BorderSizePixel = 0
+leftRail.Parent = mainWin
+
+local function makeRailTab(labelText, yOffset, activeInit)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, -16, 0, 34)
+	btn.Position = UDim2.new(0, 8, 0, yOffset)
+	btn.BackgroundColor3 = activeInit and Color3.fromRGB(16, 56, 45) or COL_CARD
+	btn.TextColor3 = activeInit and COL_EMERALD_HI or COL_TEXT_MUTED
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 11
+	btn.TextXAlignment = Enum.TextXAlignment.Left
+	btn.Text = "  " .. labelText
+	btn.BorderSizePixel = 0
+	btn.Parent = leftRail
+	addCorner(btn, 7)
+	addStroke(btn, activeInit and COL_EMERALD_HI or COL_BORDER, 1, activeInit and 0.15 or 0.45)
+	return btn
+end
+
+local tab1Btn = makeRailTab("Code & Link", 12, true)
+local tab2Btn = makeRailTab("Quét Ảnh", 52, false)
+local tab3Btn = makeRailTab("Gemini AI", 92, false)
+
+local exportDeltaBtn = Instance.new("TextButton")
+exportDeltaBtn.Size = UDim2.new(1, -16, 0, 32)
+exportDeltaBtn.Position = UDim2.new(0, 8, 1, -78)
+exportDeltaBtn.BackgroundColor3 = Color3.fromRGB(15, 76, 58)
+exportDeltaBtn.TextColor3 = COL_EMERALD_HI
+exportDeltaBtn.Font = Enum.Font.GothamBold
+exportDeltaBtn.TextSize = 10
+exportDeltaBtn.Text = "📤 Xuất delta/"
+exportDeltaBtn.BorderSizePixel = 0
+exportDeltaBtn.Parent = leftRail
+addCorner(exportDeltaBtn, 7)
+addStroke(exportDeltaBtn, COL_EMERALD, 1, 0.3)
+
+local modelPillLbl = Instance.new("TextLabel")
+modelPillLbl.Size = UDim2.new(1, -16, 0, 28)
+modelPillLbl.Position = UDim2.new(0, 8, 1, -38)
+modelPillLbl.BackgroundColor3 = COL_CARD_INNER
+modelPillLbl.TextColor3 = COL_EMERALD_HI
+modelPillLbl.Font = Enum.Font.Code
+modelPillLbl.TextSize = 9
+modelPillLbl.TextTruncate = Enum.TextTruncate.AtEnd
+modelPillLbl.Text = GEMINI_MODEL
+modelPillLbl.Parent = leftRail
+addCorner(modelPillLbl, 6)
+addStroke(modelPillLbl, COL_BORDER, 1, 0.5)
+
+-- Vùng nội dung chính bên phải
+local bodyArea = Instance.new("Frame")
+bodyArea.Name = "BodyArea"
+bodyArea.Size = UDim2.new(1, -146, 1, -48)
+bodyArea.Position = UDim2.new(0, 142, 0, 44)
+bodyArea.BackgroundTransparency = 1
+bodyArea.Parent = mainWin
+
+local page1 = Instance.new("Frame")
+page1.Size = UDim2.new(1, 0, 1, 0)
+page1.BackgroundTransparency = 1
+page1.Visible = true
+page1.Parent = bodyArea
+
+local page2 = Instance.new("Frame")
+page2.Size = UDim2.new(1, 0, 1, 0)
+page2.BackgroundTransparency = 1
+page2.Visible = false
+page2.Parent = bodyArea
+
+local page3 = Instance.new("Frame")
+page3.Size = UDim2.new(1, 0, 1, 0)
+page3.BackgroundTransparency = 1
+page3.Visible = false
+page3.Parent = bodyArea
+
+local function applyTabStyle(btn, isActive)
+	btn.BackgroundColor3 = isActive and Color3.fromRGB(16, 56, 45) or COL_CARD
+	btn.TextColor3 = isActive and COL_EMERALD_HI or COL_TEXT_MUTED
+	local st = btn:FindFirstChildOfClass("UIStroke")
+	if st then
+		st.Color = isActive and COL_EMERALD_HI or COL_BORDER
+		st.Transparency = isActive and 0.15 or 0.45
+	end
+end
+
+local function switchTab(idx)
+	page1.Visible = (idx == 1)
+	page2.Visible = (idx == 2)
+	page3.Visible = (idx == 3)
+	applyTabStyle(tab1Btn, idx == 1)
+	applyTabStyle(tab2Btn, idx == 2)
+	applyTabStyle(tab3Btn, idx == 3)
+end
+
+tab1Btn.MouseButton1Click:Connect(function() switchTab(1) end)
+tab2Btn.MouseButton1Click:Connect(function() switchTab(2) end)
+tab3Btn.MouseButton1Click:Connect(function() switchTab(3) end)
+
+-- Chuyển đổi Ngang / Dọc
+orientBtn.MouseButton1Click:Connect(function()
+	isLandscape = not isLandscape
+	if isLandscape then
+		mainWin.Size = UDim2.new(0, 660, 0, 415)
+		mainWin.Position = UDim2.new(0.5, -330, 0.5, -207)
+		orientBtn.Text = "↔️ Ngang"
+	else
+		mainWin.Size = UDim2.new(0, 386, 0, 575)
+		mainWin.Position = UDim2.new(0.5, -193, 0.5, -287)
+		orientBtn.Text = "↕️ Dọc"
+	end
+end)
+
+-- ============================================================================
+-- 4. TAB 1: SỬA CODE TAY + QUÉT & THAY LINK DISCORD / NÚT LOAD SCRIPT + HỎI AI
+-- ============================================================================
+local scannedEntries = {}
+
+local searchInput = Instance.new("TextBox")
+searchInput.Size = UDim2.new(1, -242, 0, 28)
+searchInput.Position = UDim2.new(0, 0, 0, 0)
+searchInput.BackgroundColor3 = COL_CARD
+searchInput.TextColor3 = COL_TEXT_MAIN
+searchInput.PlaceholderText = "Tìm chữ / link trong code..."
+searchInput.PlaceholderColor3 = COL_TEXT_MUTED
+searchInput.Font = Enum.Font.Code
+searchInput.TextSize = 11
+searchInput.ClearTextOnFocus = false
+searchInput.Parent = page1
+addCorner(searchInput, 7)
+addStroke(searchInput, COL_BORDER, 1, 0.35)
+Instance.new("UIPadding", searchInput).PaddingLeft = UDim.new(0, 8)
+
+local scanLinksBtn = Instance.new("TextButton")
+scanLinksBtn.Size = UDim2.fromOffset(102, 28)
+scanLinksBtn.Position = UDim2.new(1, -236, 0, 0)
+scanLinksBtn.BackgroundColor3 = COL_CARD
+scanLinksBtn.TextColor3 = COL_EMERALD_HI
+scanLinksBtn.Font = Enum.Font.GothamBold
+scanLinksBtn.TextSize = 10
+scanLinksBtn.Text = "🔍 Quét Link/UI"
+scanLinksBtn.BorderSizePixel = 0
+scanLinksBtn.Parent = page1
+addCorner(scanLinksBtn, 7)
+addStroke(scanLinksBtn, COL_EMERALD, 1, 0.35)
+
+local replacePopupBtn = Instance.new("TextButton")
+replacePopupBtn.Size = UDim2.fromOffset(68, 28)
+replacePopupBtn.Position = UDim2.new(1, -130, 0, 0)
+replacePopupBtn.BackgroundColor3 = Color3.fromRGB(15, 76, 58)
+replacePopupBtn.TextColor3 = COL_EMERALD_HI
+replacePopupBtn.Font = Enum.Font.GothamBold
+replacePopupBtn.TextSize = 10
+replacePopupBtn.Text = "🔗 Đổi Link"
+replacePopupBtn.BorderSizePixel = 0
+replacePopupBtn.Parent = page1
+addCorner(replacePopupBtn, 7)
+addStroke(replacePopupBtn, COL_EMERALD, 1, 0.3)
+
+local copyCodeTab1Btn = Instance.new("TextButton")
+copyCodeTab1Btn.Size = UDim2.fromOffset(58, 28)
+copyCodeTab1Btn.Position = UDim2.new(1, -58, 0, 0)
+copyCodeTab1Btn.BackgroundColor3 = COL_CARD
+copyCodeTab1Btn.TextColor3 = COL_TEXT_MAIN
+copyCodeTab1Btn.Font = Enum.Font.GothamBold
+copyCodeTab1Btn.TextSize = 10
+copyCodeTab1Btn.Text = "📋 Chép"
+copyCodeTab1Btn.BorderSizePixel = 0
+copyCodeTab1Btn.Parent = page1
+addCorner(copyCodeTab1Btn, 7)
+addStroke(copyCodeTab1Btn, COL_BORDER, 1, 0.35)
+
+local codeBox = Instance.new("TextBox")
+codeBox.Size = UDim2.new(1, 0, 1, -104)
+codeBox.Position = UDim2.new(0, 0, 0, 34)
+codeBox.BackgroundColor3 = COL_CARD_INNER
+codeBox.TextColor3 = Color3.fromRGB(167, 243, 208)
+codeBox.PlaceholderText = "Dán code vào đây để sửa tay trực tiếp, dùng [🔗 Đổi Link] thay link Discord / nút load script, hoặc bấm [🤖 Hỏi AI]..."
+codeBox.PlaceholderColor3 = COL_TEXT_MUTED
+codeBox.Font = Enum.Font.Code
+codeBox.TextSize = 11
+codeBox.MultiLine = true
+codeBox.ClearTextOnFocus = false
+codeBox.TextXAlignment = Enum.TextXAlignment.Left
+codeBox.TextYAlignment = Enum.TextYAlignment.Top
+codeBox.Text = "-- GAU STUDIO V19 - Sửa tay trực tiếp hoặc thay link Discord / Load Script\nlocal discordInvite = \"https://discord.gg/example\"\n-- loadstring(game:HttpGet(\"https://raw.githubusercontent.com/example/main.lua\"))()"
+codeBox.Parent = page1
+addCorner(codeBox, 8)
+addStroke(codeBox, COL_BORDER, 1, 0.3)
+Instance.new("UIPadding", codeBox).PaddingLeft = UDim.new(0, 8)
+Instance.new("UIPadding", codeBox).PaddingTop = UDim.new(0, 6)
+
+local reqBox = Instance.new("TextBox")
+reqBox.Size = UDim2.new(1, -162, 0, 30)
+reqBox.Position = UDim2.new(0, 0, 1, -64)
+reqBox.BackgroundColor3 = COL_CARD
+reqBox.TextColor3 = COL_TEXT_MAIN
+reqBox.PlaceholderText = "Yêu cầu sửa code gửi tới Gemini..."
+reqBox.PlaceholderColor3 = COL_TEXT_MUTED
+reqBox.Font = Enum.Font.Gotham
+reqBox.TextSize = 11
+reqBox.ClearTextOnFocus = false
+reqBox.Parent = page1
+addCorner(reqBox, 7)
+addStroke(reqBox, COL_EMERALD, 1, 0.35)
+Instance.new("UIPadding", reqBox).PaddingLeft = UDim.new(0, 8)
+
+local askAiBtn = Instance.new("TextButton")
+askAiBtn.Size = UDim2.fromOffset(86, 30)
+askAiBtn.Position = UDim2.new(1, -156, 1, -64)
+askAiBtn.BackgroundColor3 = COL_EMERALD
+askAiBtn.TextColor3 = Color3.fromRGB(7, 15, 12)
+askAiBtn.Font = Enum.Font.GothamBold
+askAiBtn.TextSize = 11
+askAiBtn.Text = "🤖 Hỏi AI"
+askAiBtn.BorderSizePixel = 0
+askAiBtn.Parent = page1
+addCorner(askAiBtn, 7)
+
+local saveModalOpenBtn = Instance.new("TextButton")
+saveModalOpenBtn.Size = UDim2.fromOffset(64, 30)
+saveModalOpenBtn.Position = UDim2.new(1, -64, 1, -64)
+saveModalOpenBtn.BackgroundColor3 = Color3.fromRGB(15, 76, 58)
+saveModalOpenBtn.TextColor3 = COL_EMERALD_HI
+saveModalOpenBtn.Font = Enum.Font.GothamBold
+saveModalOpenBtn.TextSize = 11
+saveModalOpenBtn.Text = "💾 Lưu"
+saveModalOpenBtn.BorderSizePixel = 0
+saveModalOpenBtn.Parent = page1
+addCorner(saveModalOpenBtn, 7)
+addStroke(saveModalOpenBtn, COL_EMERALD_HI, 1, 0.25)
+
+local statusLbl1 = Instance.new("TextLabel")
+statusLbl1.Size = UDim2.new(1, 0, 0, 24)
+statusLbl1.Position = UDim2.new(0, 0, 1, -28)
+statusLbl1.BackgroundTransparency = 1
+statusLbl1.TextColor3 = COL_TEXT_MUTED
+statusLbl1.Font = Enum.Font.GothamMedium
+statusLbl1.TextSize = 10
+statusLbl1.TextXAlignment = Enum.TextXAlignment.Left
+statusLbl1.TextTruncate = Enum.TextTruncate.AtEnd
+statusLbl1.Text = "Sửa tay trực tiếp trên khung code • Lưu vào AI GAU MODS STUDIO/<tên>.txt"
+statusLbl1.Parent = page1
+
+-- Modal thay nhanh Link Discord / Link Nút Load Script / Văn bản
+local linkDialog = Instance.new("Frame")
+linkDialog.Size = UDim2.fromOffset(336, 182)
+linkDialog.Position = UDim2.new(0.5, -168, 0.5, -91)
+linkDialog.BackgroundColor3 = COL_CARD
+linkDialog.BorderSizePixel = 0
+linkDialog.Visible = false
+linkDialog.ZIndex = 25
+linkDialog.Parent = mainWin
+addCorner(linkDialog, 10)
+addStroke(linkDialog, COL_EMERALD_HI, 1.3, 0.15)
+
+local linkDlgTitle = Instance.new("TextLabel")
+linkDlgTitle.Size = UDim2.new(1, -20, 0, 22)
+linkDlgTitle.Position = UDim2.fromOffset(10, 8)
+linkDlgTitle.BackgroundTransparency = 1
+linkDlgTitle.Text = "🔗 Thay Link Discord / Link Load Script / Văn bản"
+linkDlgTitle.TextColor3 = COL_EMERALD_HI
+linkDlgTitle.Font = Enum.Font.GothamBold
+linkDlgTitle.TextSize = 11
+linkDlgTitle.TextXAlignment = Enum.TextXAlignment.Left
+linkDlgTitle.ZIndex = 26
+linkDlgTitle.Parent = linkDialog
+
+local oldLinkBox = Instance.new("TextBox")
+oldLinkBox.Size = UDim2.new(1, -20, 0, 32)
+oldLinkBox.Position = UDim2.fromOffset(10, 36)
+oldLinkBox.BackgroundColor3 = COL_CARD_INNER
+oldLinkBox.TextColor3 = COL_TEXT_MAIN
+oldLinkBox.PlaceholderText = "Link/văn bản cũ cần thay (vd: https://discord.gg/...)"
+oldLinkBox.PlaceholderColor3 = COL_TEXT_MUTED
+oldLinkBox.Font = Enum.Font.Code
+oldLinkBox.TextSize = 10
+oldLinkBox.ClearTextOnFocus = false
+oldLinkBox.ZIndex = 26
+oldLinkBox.Parent = linkDialog
+addCorner(oldLinkBox, 7)
+addStroke(oldLinkBox, COL_BORDER, 1, 0.35)
+Instance.new("UIPadding", oldLinkBox).PaddingLeft = UDim.new(0, 8)
+
+local newLinkBox = Instance.new("TextBox")
+newLinkBox.Size = UDim2.new(1, -20, 0, 32)
+newLinkBox.Position = UDim2.fromOffset(10, 76)
+newLinkBox.BackgroundColor3 = COL_CARD_INNER
+newLinkBox.TextColor3 = COL_EMERALD_HI
+newLinkBox.PlaceholderText = "Link Discord / Link load script mới của bạn..."
+newLinkBox.PlaceholderColor3 = COL_TEXT_MUTED
+newLinkBox.Font = Enum.Font.Code
+newLinkBox.TextSize = 10
+newLinkBox.ClearTextOnFocus = false
+newLinkBox.ZIndex = 26
+newLinkBox.Parent = linkDialog
+addCorner(newLinkBox, 7)
+addStroke(newLinkBox, COL_EMERALD, 1, 0.35)
+Instance.new("UIPadding", newLinkBox).PaddingLeft = UDim.new(0, 8)
+
+local applyLinkBtn = Instance.new("TextButton")
+applyLinkBtn.Size = UDim2.new(0.5, -14, 0, 32)
+applyLinkBtn.Position = UDim2.new(0, 10, 1, -44)
+applyLinkBtn.BackgroundColor3 = COL_EMERALD
+applyLinkBtn.TextColor3 = Color3.fromRGB(7, 15, 12)
+applyLinkBtn.Font = Enum.Font.GothamBold
+applyLinkBtn.TextSize = 11
+applyLinkBtn.Text = "✅ Thay Link"
+applyLinkBtn.BorderSizePixel = 0
+applyLinkBtn.ZIndex = 26
+applyLinkBtn.Parent = linkDialog
+addCorner(applyLinkBtn, 7)
+
+local closeLinkDlgBtn = Instance.new("TextButton")
+closeLinkDlgBtn.Size = UDim2.new(0.5, -14, 0, 32)
+closeLinkDlgBtn.Position = UDim2.new(0.5, 4, 1, -44)
+closeLinkDlgBtn.BackgroundColor3 = Color3.fromRGB(36, 45, 58)
+closeLinkDlgBtn.TextColor3 = COL_TEXT_MAIN
+closeLinkDlgBtn.Font = Enum.Font.GothamBold
+closeLinkDlgBtn.TextSize = 11
+closeLinkDlgBtn.Text = "Đóng"
+closeLinkDlgBtn.BorderSizePixel = 0
+closeLinkDlgBtn.ZIndex = 26
+closeLinkDlgBtn.Parent = linkDialog
+addCorner(closeLinkDlgBtn, 7)
+
+replacePopupBtn.MouseButton1Click:Connect(function()
+	-- Tự điền sẵn link đầu tiên tìm thấy trong code nếu ô cũ đang trống
+	if oldLinkBox.Text:match("^%s*$") then
+		local urls = extractUrls(codeBox.Text)
+		if urls[1] then
+			oldLinkBox.Text = urls[1]
+		end
+	end
+	linkDialog.Visible = true
+end)
+
+closeLinkDlgBtn.MouseButton1Click:Connect(function()
+	linkDialog.Visible = false
+end)
+
+applyLinkBtn.MouseButton1Click:Connect(function()
+	local oldStr = oldLinkBox.Text:match("^%s*(.-)%s*$")
+	local newStr = newLinkBox.Text:match("^%s*(.-)%s*$")
+	if oldStr == "" or newStr == "" then
+		statusLbl1.TextColor3 = Color3.fromRGB(251, 191, 36)
+		statusLbl1.Text = "Nhập đủ link/văn bản cũ và link mới của bạn."
+		return
+	end
+
+	CUSTOM_LINK_MAP[oldStr] = newStr
+	local replacedCode, count = plainReplaceAll(codeBox.Text, oldStr, newStr)
+	codeBox.Text = replacedCode
+
+	for _, it in ipairs(scannedEntries) do
+		if it.oldVal == oldStr then
+			it.newVal = newStr
+		end
+	end
+
+	-- Cập nhật luôn trên UI đang mở nếu khớp
+	pcall(function()
+		for _, inst in ipairs(CoreGui:GetDescendants()) do
+			if not isOwnGui(inst) and (inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox")) then
+				if inst.Text == oldStr then
+					inst.Text = newStr
+				end
+			end
+		end
+	end)
+
+	linkDialog.Visible = false
+	statusLbl1.TextColor3 = COL_EMERALD_HI
+	statusLbl1.Text = string.format("✅ Đã thay %d vị trí thành link của bạn.", count)
+end)
+
+-- Modal đặt tên lưu vào thư mục "AI GAU MODS STUDIO"
+local saveDialog = Instance.new("Frame")
+saveDialog.Size = UDim2.fromOffset(312, 146)
+saveDialog.Position = UDim2.new(0.5, -156, 0.5, -73)
+saveDialog.BackgroundColor3 = COL_CARD
+saveDialog.BorderSizePixel = 0
+saveDialog.Visible = false
+saveDialog.ZIndex = 25
+saveDialog.Parent = mainWin
+addCorner(saveDialog, 10)
+addStroke(saveDialog, COL_EMERALD_HI, 1.3, 0.15)
+
+local saveDlgTitle = Instance.new("TextLabel")
+saveDlgTitle.Size = UDim2.new(1, -20, 0, 22)
+saveDlgTitle.Position = UDim2.fromOffset(10, 10)
+saveDlgTitle.BackgroundTransparency = 1
+saveDlgTitle.Text = "💾 Lưu vào AI GAU MODS STUDIO/<tên>.txt"
+saveDlgTitle.TextColor3 = COL_EMERALD_HI
+saveDlgTitle.Font = Enum.Font.GothamBold
+saveDlgTitle.TextSize = 11
+saveDlgTitle.TextXAlignment = Enum.TextXAlignment.Left
+saveDlgTitle.ZIndex = 26
+saveDlgTitle.Parent = saveDialog
+
+local saveNameBox = Instance.new("TextBox")
+saveNameBox.Size = UDim2.new(1, -20, 0, 32)
+saveNameBox.Position = UDim2.fromOffset(10, 38)
+saveNameBox.BackgroundColor3 = COL_CARD_INNER
+saveNameBox.TextColor3 = COL_TEXT_MAIN
+saveNameBox.PlaceholderText = "Tên file (vd: gau_script)..."
+saveNameBox.Font = Enum.Font.Code
+saveNameBox.TextSize = 11
+saveNameBox.ClearTextOnFocus = false
+saveNameBox.Text = "gau_mod_script"
+saveNameBox.ZIndex = 26
+saveNameBox.Parent = saveDialog
+addCorner(saveNameBox, 7)
+addStroke(saveNameBox, COL_EMERALD, 1, 0.35)
+Instance.new("UIPadding", saveNameBox).PaddingLeft = UDim.new(0, 8)
+
+local confirmSaveBtn = Instance.new("TextButton")
+confirmSaveBtn.Size = UDim2.new(0.5, -14, 0, 32)
+confirmSaveBtn.Position = UDim2.new(0, 10, 1, -44)
+confirmSaveBtn.BackgroundColor3 = COL_EMERALD
+confirmSaveBtn.TextColor3 = Color3.fromRGB(7, 15, 12)
+confirmSaveBtn.Font = Enum.Font.GothamBold
+confirmSaveBtn.TextSize = 11
+confirmSaveBtn.Text = "✅ Lưu file"
+confirmSaveBtn.BorderSizePixel = 0
+confirmSaveBtn.ZIndex = 26
+confirmSaveBtn.Parent = saveDialog
+addCorner(confirmSaveBtn, 7)
+
+local cancelSaveBtn = Instance.new("TextButton")
+cancelSaveBtn.Size = UDim2.new(0.5, -14, 0, 32)
+cancelSaveBtn.Position = UDim2.new(0.5, 4, 1, -44)
+cancelSaveBtn.BackgroundColor3 = Color3.fromRGB(36, 45, 58)
+cancelSaveBtn.TextColor3 = COL_TEXT_MAIN
+cancelSaveBtn.Font = Enum.Font.GothamBold
+cancelSaveBtn.TextSize = 11
+cancelSaveBtn.Text = "Hủy"
+cancelSaveBtn.BorderSizePixel = 0
+cancelSaveBtn.ZIndex = 26
+cancelSaveBtn.Parent = saveDialog
+addCorner(cancelSaveBtn, 7)
+
+saveModalOpenBtn.MouseButton1Click:Connect(function()
+	saveDialog.Visible = true
+	saveNameBox:CaptureFocus()
+end)
+
+cancelSaveBtn.MouseButton1Click:Connect(function()
+	saveDialog.Visible = false
+end)
+
+confirmSaveBtn.MouseButton1Click:Connect(function()
+	local ok, msg = saveToAiGauModsStudio(saveNameBox.Text, codeBox.Text)
+	saveDialog.Visible = false
+	statusLbl1.TextColor3 = ok and COL_EMERALD_HI or Color3.fromRGB(251, 113, 133)
+	statusLbl1.Text = (ok and "✅ " or "❌ ") .. msg
+end)
+
+copyCodeTab1Btn.MouseButton1Click:Connect(function()
+	local copied = copyToClipboard(codeBox.Text)
+	statusLbl1.TextColor3 = copied and COL_EMERALD_HI or Color3.fromRGB(251, 113, 133)
+	statusLbl1.Text = copied and "📋 Đã sao chép code vào clipboard." or "Executor không hỗ trợ clipboard."
+end)
+
+scanLinksBtn.MouseButton1Click:Connect(function()
+	scannedEntries = scanTextAndLinks(codeBox.Text)
+	local outLines = {
+		"-- GAU STUDIO V19 - BẢNG VĂN BẢN, LINK DISCORD & LINK LOAD SCRIPT (" .. tostring(#scannedEntries) .. " mục)",
+		"local TARGET_REPLACEMENTS = {",
+	}
+	local linkCount = 0
+	for _, item in ipairs(scannedEntries) do
+		if item.kind ~= "UI_TEXT" then
+			linkCount += 1
+		end
+		table.insert(outLines, string.format(
+			'\t[%q] = %q, -- [%s | %s | %s]',
+			item.oldVal,
+			item.newVal,
+			item.kind,
+			item.id,
+			item.loc
+		))
+	end
+	table.insert(outLines, "}")
+	codeBox.Text = table.concat(outLines, "\n")
+	statusLbl1.TextColor3 = COL_EMERALD_HI
+	statusLbl1.Text = string.format("🔍 Quét xong %d mục (trong đó %d link Discord / load script).", #scannedEntries, linkCount)
+end)
+
+searchInput.FocusLost:Connect(function()
+	local q = searchInput.Text:match("^%s*(.-)%s*$")
+	if q == "" then return end
+	local foundPos = codeBox.Text:lower():find(q:lower(), 1, true)
+	if foundPos then
+		codeBox.CursorPosition = math.min(#codeBox.Text + 1, foundPos + #q)
+		statusLbl1.TextColor3 = COL_EMERALD_HI
+		statusLbl1.Text = "Tìm thấy '" .. q .. "' tại vị trí #" .. tostring(foundPos)
+	else
+		statusLbl1.TextColor3 = Color3.fromRGB(251, 191, 36)
+		statusLbl1.Text = "Không khớp '" .. q .. "' trong code hiện tại."
+	end
+end)
+
+local isAskingCodeAi = false
+askAiBtn.MouseButton1Click:Connect(function()
+	if isAskingCodeAi then return end
+	local req = reqBox.Text:match("^%s*(.-)%s*$")
+	if req == "" then
+		statusLbl1.TextColor3 = Color3.fromRGB(251, 191, 36)
+		statusLbl1.Text = "Nhập yêu cầu sửa code trước khi bấm [🤖 Hỏi AI]."
+		return
+	end
+
+	isAskingCodeAi = true
+	askAiBtn.Text = "⏳..."
+	statusLbl1.TextColor3 = COL_EMERALD_HI
+	statusLbl1.Text = "Đang gọi Google AI Studio (" .. GEMINI_MODEL .. ")..."
+
+	local srcCode = codeBox.Text
+	task.spawn(function()
+		local ok, resultOrErr, ms = GauGemini.Ask(req, {
+			isCodeMode = true,
+			sourceCode = srcCode,
+		})
+		isAskingCodeAi = false
+		askAiBtn.Text = "🤖 Hỏi AI"
+		if ok and resultOrErr ~= "" then
+			codeBox.Text = resultOrErr
+			statusLbl1.TextColor3 = COL_EMERALD_HI
+			statusLbl1.Text = string.format("✅ Gemini sửa xong (%dms) • Bấm [💾 Lưu] để lưu file.", ms)
+		else
+			statusLbl1.TextColor3 = Color3.fromRGB(251, 113, 133)
+			statusLbl1.Text = "❌ " .. tostring(resultOrErr)
+		end
+	end)
+end)
+
+exportDeltaBtn.MouseButton1Click:Connect(function()
+	local exportContent = buildExportScript(scannedEntries, codeBox.Text)
+	local ok, msg = writeTextFile("delta", "gau_v19_export_" .. tostring(os.time()), exportContent)
+	copyToClipboard(exportContent)
+	statusLbl1.TextColor3 = ok and COL_EMERALD_HI or Color3.fromRGB(251, 191, 36)
+	statusLbl1.Text = (ok and "📤 " or "📋 Đã chép full • ") .. msg
+end)
+
+-- ============================================================================
+-- 5. TAB 2: QUÉT ẢNH (OPTION 2: XEM TRƯỚC + CODE + NÚT CHÉP NHANH ID & CODE)
+-- ============================================================================
+local imgTopRow = Instance.new("Frame")
+imgTopRow.Size = UDim2.new(1, 0, 0, 32)
+imgTopRow.Position = UDim2.new(0, 0, 0, 0)
+imgTopRow.BackgroundTransparency = 1
+imgTopRow.Parent = page2
+
+local scanImgBtn = Instance.new("TextButton")
+scanImgBtn.Size = UDim2.fromOffset(102, 32)
+scanImgBtn.Position = UDim2.new(0, 0, 0, 0)
+scanImgBtn.BackgroundColor3 = COL_EMERALD
+scanImgBtn.TextColor3 = Color3.fromRGB(7, 15, 12)
+scanImgBtn.Font = Enum.Font.GothamBold
+scanImgBtn.TextSize = 11
+scanImgBtn.Text = "🔍 Quét Ảnh"
+scanImgBtn.BorderSizePixel = 0
+scanImgBtn.Parent = imgTopRow
+addCorner(scanImgBtn, 7)
+
+local liveAssetBox = Instance.new("TextBox")
+liveAssetBox.Size = UDim2.new(1, -184, 1, 0)
+liveAssetBox.Position = UDim2.fromOffset(108, 0)
+liveAssetBox.BackgroundColor3 = COL_CARD
+liveAssetBox.TextColor3 = COL_TEXT_MAIN
+liveAssetBox.PlaceholderText = "Gõ/dán ID ảnh -> tự xem trước..."
+liveAssetBox.PlaceholderColor3 = COL_TEXT_MUTED
+liveAssetBox.Font = Enum.Font.Code
+liveAssetBox.TextSize = 11
+liveAssetBox.ClearTextOnFocus = false
+liveAssetBox.Text = DEFAULT_PREVIEW_ID
+liveAssetBox.Parent = imgTopRow
+addCorner(liveAssetBox, 7)
+addStroke(liveAssetBox, COL_BORDER, 1, 0.35)
+Instance.new("UIPadding", liveAssetBox).PaddingLeft = UDim.new(0, 8)
+
+local liveThumb = Instance.new("ImageLabel")
+liveThumb.Size = UDim2.fromOffset(70, 32)
+liveThumb.Position = UDim2.new(1, -70, 0, 0)
+liveThumb.BackgroundColor3 = COL_CARD_INNER
+liveThumb.Image = DEFAULT_PREVIEW_ID
+liveThumb.ScaleType = Enum.ScaleType.Fit
+liveThumb.Parent = imgTopRow
+addCorner(liveThumb, 7)
+addStroke(liveThumb, COL_EMERALD, 1, 0.3)
+
+local function syncLivePreview(rawInput)
+	local uri = normalizeAssetUri(rawInput)
+	if uri and uri ~= "" then
+		pcall(function() liveThumb.Image = uri end)
+		task.spawn(function()
+			pcall(function() ContentProvider:PreloadAsync({ liveThumb }) end)
+		end)
+	end
+end
+
+liveAssetBox:GetPropertyChangedSignal("Text"):Connect(function()
+	syncLivePreview(liveAssetBox.Text)
+end)
+
+local imgScroll = Instance.new("ScrollingFrame")
+imgScroll.Size = UDim2.new(1, 0, 1, -38)
+imgScroll.Position = UDim2.new(0, 0, 0, 38)
+imgScroll.BackgroundTransparency = 1
+imgScroll.ScrollBarThickness = 4
+imgScroll.ScrollBarImageColor3 = COL_EMERALD
+imgScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+imgScroll.Parent = page2
+
+local imgListLayout = Instance.new("UIListLayout")
+imgListLayout.Padding = UDim.new(0, 7)
+imgListLayout.Parent = imgScroll
+
+imgListLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+	imgScroll.CanvasSize = UDim2.new(0, 0, 0, imgListLayout.AbsoluteContentSize.Y + 10)
+end)
+
+local function renderOption2ImageCards(items)
+	for _, ch in ipairs(imgScroll:GetChildren()) do
+		if not ch:IsA("UIListLayout") then ch:Destroy() end
+	end
+
+	for _, item in ipairs(items) do
+		local card = Instance.new("Frame")
+		card.Size = UDim2.new(1, -6, 0, 66)
+		card.BackgroundColor3 = COL_CARD
+		card.BorderSizePixel = 0
+		card.Parent = imgScroll
+		addCorner(card, 9)
+		addStroke(card, COL_BORDER, 1, 0.25)
+
+		local thumb = Instance.new("ImageLabel")
+		thumb.Size = UDim2.fromOffset(52, 52)
+		thumb.Position = UDim2.new(0, 7, 0.5, -26)
+		thumb.BackgroundColor3 = COL_CARD_INNER
+		thumb.Image = item.asset
+		thumb.ScaleType = Enum.ScaleType.Fit
+		thumb.Parent = card
+		addCorner(thumb, 7)
+		addStroke(thumb, COL_EMERALD, 1, 0.35)
+
+		local metaLbl = Instance.new("TextLabel")
+		metaLbl.Size = UDim2.new(1, -196, 1, -8)
+		metaLbl.Position = UDim2.fromOffset(66, 4)
+		metaLbl.BackgroundTransparency = 1
+		metaLbl.TextColor3 = COL_TEXT_MAIN
+		metaLbl.Font = Enum.Font.Code
+		metaLbl.TextSize = 10
+		metaLbl.TextWrapped = true
+		metaLbl.TextXAlignment = Enum.TextXAlignment.Left
+		metaLbl.TextYAlignment = Enum.TextYAlignment.Center
+		metaLbl.Text = string.format("ID: %s\n%s", tostring(item.id), tostring(item.codeLine))
+		metaLbl.Parent = card
+
+		local copyIdPill = Instance.new("TextButton")
+		copyIdPill.Size = UDim2.fromOffset(54, 26)
+		copyIdPill.Position = UDim2.new(1, -124, 0.5, -13)
+		copyIdPill.BackgroundColor3 = COL_CARD_INNER
+		copyIdPill.TextColor3 = COL_EMERALD_HI
+		copyIdPill.Font = Enum.Font.GothamBold
+		copyIdPill.TextSize = 10
+		copyIdPill.Text = "ID"
+		copyIdPill.BorderSizePixel = 0
+		copyIdPill.Parent = card
+		addCorner(copyIdPill, 6)
+		addStroke(copyIdPill, COL_EMERALD, 1, 0.25)
+
+		copyIdPill.MouseButton1Click:Connect(function()
+			copyToClipboard(item.asset)
+			liveAssetBox.Text = item.asset
+			copyIdPill.Text = "✓ ID"
+			task.delay(1, function()
+				if copyIdPill and copyIdPill.Parent then copyIdPill.Text = "ID" end
+			end)
+		end)
+
+		local copyCodePill = Instance.new("TextButton")
+		copyCodePill.Size = UDim2.fromOffset(60, 26)
+		copyCodePill.Position = UDim2.new(1, -66, 0.5, -13)
+		copyCodePill.BackgroundColor3 = Color3.fromRGB(15, 76, 58)
+		copyCodePill.TextColor3 = COL_EMERALD_HI
+		copyCodePill.Font = Enum.Font.GothamBold
+		copyCodePill.TextSize = 10
+		copyCodePill.Text = "Code"
+		copyCodePill.BorderSizePixel = 0
+		copyCodePill.Parent = card
+		addCorner(copyCodePill, 6)
+		addStroke(copyCodePill, COL_EMERALD_HI, 1, 0.25)
+
+		copyCodePill.MouseButton1Click:Connect(function()
+			copyToClipboard(item.codeLine)
+			copyCodePill.Text = "✓ Code"
+			task.delay(1, function()
+				if copyCodePill and copyCodePill.Parent then copyCodePill.Text = "Code" end
+			end)
+		end)
+	end
+end
+
+scanImgBtn.MouseButton1Click:Connect(function()
+	local assets = scanImageAssets(codeBox.Text)
+	renderOption2ImageCards(assets)
+	statusLbl1.TextColor3 = COL_EMERALD_HI
+	statusLbl1.Text = "🖼️ Đã quét " .. tostring(#assets) .. " ID ảnh."
+end)
+
+-- ============================================================================
+-- 6. TAB 3: GEMINI AI (CUỐI MỖI CÂU TRẢ LỜI CÓ NÚT [Sao chép] VÀ [Lưu])
+-- ============================================================================
+local modelRow = Instance.new("Frame")
+modelRow.Size = UDim2.new(1, 0, 0, 30)
+modelRow.Position = UDim2.new(0, 0, 0, 0)
+modelRow.BackgroundTransparency = 1
+modelRow.Parent = page3
+
+local modelBox = Instance.new("TextBox")
+modelBox.Size = UDim2.new(1, -96, 1, 0)
+modelBox.Position = UDim2.new(0, 0, 0, 0)
+modelBox.BackgroundColor3 = COL_CARD
+modelBox.TextColor3 = COL_EMERALD_HI
+modelBox.PlaceholderText = "Nhập tên model Gemini..."
+modelBox.Font = Enum.Font.Code
+modelBox.TextSize = 11
+modelBox.ClearTextOnFocus = false
+modelBox.Text = GEMINI_MODEL
+modelBox.Parent = modelRow
+addCorner(modelBox, 7)
+addStroke(modelBox, COL_EMERALD, 1, 0.35)
+Instance.new("UIPadding", modelBox).PaddingLeft = UDim.new(0, 8)
+
+local testApiBtn = Instance.new("TextButton")
+testApiBtn.Size = UDim2.fromOffset(90, 30)
+testApiBtn.Position = UDim2.new(1, -90, 0, 0)
+testApiBtn.BackgroundColor3 = COL_EMERALD
+testApiBtn.TextColor3 = Color3.fromRGB(7, 15, 12)
+testApiBtn.Font = Enum.Font.GothamBold
+testApiBtn.TextSize = 10
+testApiBtn.Text = "🔌 Test API"
+testApiBtn.BorderSizePixel = 0
+testApiBtn.Parent = modelRow
+addCorner(testApiBtn, 7)
+
+local function applyModelName(nameVal)
+	local trimmed = tostring(nameVal or ""):match("^%s*(.-)%s*$")
+	if trimmed ~= "" then
+		GEMINI_MODEL = trimmed
+		modelBox.Text = trimmed
+		modelPillLbl.Text = trimmed
+		statusLbl1.Text = "Model: " .. GEMINI_MODEL
+	end
+end
+
+modelBox.FocusLost:Connect(function()
+	applyModelName(modelBox.Text)
+end)
+
+local chipsRow = Instance.new("Frame")
+chipsRow.Size = UDim2.new(1, 0, 0, 24)
+chipsRow.Position = UDim2.new(0, 0, 0, 35)
+chipsRow.BackgroundTransparency = 1
+chipsRow.Parent = page3
+
+for i, pModel in ipairs(PRESET_MODELS) do
+	local chip = Instance.new("TextButton")
+	chip.Size = UDim2.new(0.333, -4, 1, 0)
+	chip.Position = UDim2.new((i - 1) * 0.333, (i - 1) * 2, 0, 0)
+	chip.BackgroundColor3 = COL_CARD
+	chip.TextColor3 = COL_TEXT_MAIN
+	chip.Font = Enum.Font.GothamMedium
+	chip.TextSize = 10
+	chip.TextTruncate = Enum.TextTruncate.AtEnd
+	chip.Text = pModel
+	chip.BorderSizePixel = 0
+	chip.Parent = chipsRow
+	addCorner(chip, 6)
+	addStroke(chip, COL_BORDER, 1, 0.35)
+
+	chip.MouseButton1Click:Connect(function()
+		applyModelName(pModel)
+	end)
+end
+
+-- Khung danh sách tin nhắn AI (cuối mỗi câu trả lời của AI có sẵn nút [Sao chép] & [Lưu])
+local chatScroll = Instance.new("ScrollingFrame")
+chatScroll.Name = "GeminiChatScroll"
+chatScroll.Size = UDim2.new(1, 0, 1, -102)
+chatScroll.Position = UDim2.new(0, 0, 0, 65)
+chatScroll.BackgroundColor3 = COL_CARD_INNER
+chatScroll.BorderSizePixel = 0
+chatScroll.ScrollBarThickness = 4
+chatScroll.ScrollBarImageColor3 = COL_EMERALD
+chatScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+chatScroll.Parent = page3
+addCorner(chatScroll, 8)
+addStroke(chatScroll, COL_BORDER, 1, 0.3)
+
+local chatPad = Instance.new("UIPadding")
+chatPad.PaddingTop = UDim.new(0, 8)
+chatPad.PaddingBottom = UDim.new(0, 8)
+chatPad.PaddingLeft = UDim.new(0, 8)
+chatPad.PaddingRight = UDim.new(0, 8)
+chatPad.Parent = chatScroll
+
+local chatLayout = Instance.new("UIListLayout")
+chatLayout.FillDirection = Enum.FillDirection.Vertical
+chatLayout.SortOrder = Enum.SortOrder.LayoutOrder
+chatLayout.Padding = UDim.new(0, 8)
+chatLayout.Parent = chatScroll
+
+chatLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+	chatScroll.CanvasSize = UDim2.new(0, 0, 0, chatLayout.AbsoluteContentSize.Y + 16)
+end)
+
+local chatOrderCounter = 0
+
+local function appendUserBubble(userText)
+	chatOrderCounter += 1
+	local row = Instance.new("Frame")
+	row.LayoutOrder = chatOrderCounter
+	row.BackgroundTransparency = 1
+	row.AutomaticSize = Enum.AutomaticSize.Y
+	row.Size = UDim2.new(1, -6, 0, 0)
+	row.Parent = chatScroll
+
+	local bubble = Instance.new("TextLabel")
+	bubble.BackgroundColor3 = Color3.fromRGB(16, 56, 45)
+	bubble.TextColor3 = COL_TEXT_MAIN
+	bubble.Font = Enum.Font.Gotham
+	bubble.TextSize = 11
+	bubble.TextWrapped = true
+	bubble.TextXAlignment = Enum.TextXAlignment.Left
+	bubble.AutomaticSize = Enum.AutomaticSize.Y
+	bubble.Size = UDim2.new(0.88, 0, 0, 0)
+	bubble.Position = UDim2.new(0.12, 0, 0, 0)
+	bubble.Text = tostring(userText or "")
+	bubble.Parent = row
+	addCorner(bubble, 8)
+	addStroke(bubble, COL_EMERALD, 1, 0.3)
+
+	local bPad = Instance.new("UIPadding")
+	bPad.PaddingTop = UDim.new(0, 6)
+	bPad.PaddingBottom = UDim.new(0, 6)
+	bPad.PaddingLeft = UDim.new(0, 9)
+	bPad.PaddingRight = UDim.new(0, 9)
+	bPad.Parent = bubble
+
+	task.defer(function()
+		chatScroll.CanvasPosition = Vector2.new(0, math.max(0, chatLayout.AbsoluteContentSize.Y))
+	end)
+end
+
+-- Khối AI trả lời kèm 2 nút [Sao chép] và [Lưu] ở cuối đoạn
+local function appendAiReplyCard(headerTag, replyText)
+	chatOrderCounter += 1
+	local card = Instance.new("Frame")
+	card.Name = "AiReplyCard"
+	card.LayoutOrder = chatOrderCounter
+	card.BackgroundColor3 = COL_CARD
+	card.BorderSizePixel = 0
+	card.AutomaticSize = Enum.AutomaticSize.Y
+	card.Size = UDim2.new(1, -6, 0, 0)
+	card.Parent = chatScroll
+	addCorner(card, 9)
+	addStroke(card, COL_EMERALD, 1, 0.35)
+
+	local cPad = Instance.new("UIPadding")
+	cPad.PaddingTop = UDim.new(0, 7)
+	cPad.PaddingBottom = UDim.new(0, 7)
+	cPad.PaddingLeft = UDim.new(0, 9)
+	cPad.PaddingRight = UDim.new(0, 9)
+	cPad.Parent = card
+
+	local cLayout = Instance.new("UIListLayout")
+	cLayout.FillDirection = Enum.FillDirection.Vertical
+	cLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	cLayout.Padding = UDim.new(0, 6)
+	cLayout.Parent = card
+
+	local tagLbl = Instance.new("TextLabel")
+	tagLbl.LayoutOrder = 1
+	tagLbl.BackgroundTransparency = 1
+	tagLbl.TextColor3 = COL_EMERALD_HI
+	tagLbl.Font = Enum.Font.GothamBold
+	tagLbl.TextSize = 10
+	tagLbl.TextXAlignment = Enum.TextXAlignment.Left
+	tagLbl.Size = UDim2.new(1, 0, 0, 14)
+	tagLbl.Text = tostring(headerTag or ("Gemini • " .. GEMINI_MODEL))
+	tagLbl.Parent = card
+
+	local bodyLbl = Instance.new("TextLabel")
+	bodyLbl.LayoutOrder = 2
+	bodyLbl.BackgroundTransparency = 1
+	bodyLbl.TextColor3 = COL_TEXT_MAIN
+	bodyLbl.Font = Enum.Font.Code
+	bodyLbl.TextSize = 11
+	bodyLbl.TextWrapped = true
+	bodyLbl.TextXAlignment = Enum.TextXAlignment.Left
+	bodyLbl.TextYAlignment = Enum.TextYAlignment.Top
+	bodyLbl.AutomaticSize = Enum.AutomaticSize.Y
+	bodyLbl.Size = UDim2.new(1, 0, 0, 0)
+	bodyLbl.Text = tostring(replyText or "")
+	bodyLbl.Parent = card
+
+	-- Hàng nút ở cuối mỗi câu trả lời của AI: [Sao chép] và [Lưu]
+	local footerBar = Instance.new("Frame")
+	footerBar.LayoutOrder = 3
+	footerBar.BackgroundTransparency = 1
+	footerBar.Size = UDim2.new(1, 0, 0, 26)
+	footerBar.Parent = card
+
+	local fLayout = Instance.new("UIListLayout")
+	fLayout.FillDirection = Enum.FillDirection.Horizontal
+	fLayout.HorizontalAlignment = Enum.HorizontalAlignment.Right
+	fLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+	fLayout.Padding = UDim.new(0, 6)
+	fLayout.Parent = footerBar
+
+	local copyAiBtn = Instance.new("TextButton")
+	copyAiBtn.LayoutOrder = 1
+	copyAiBtn.Size = UDim2.fromOffset(78, 24)
+	copyAiBtn.BackgroundColor3 = COL_CARD_INNER
+	copyAiBtn.TextColor3 = COL_EMERALD_HI
+	copyAiBtn.Font = Enum.Font.GothamBold
+	copyAiBtn.TextSize = 10
+	copyAiBtn.Text = "Sao chép"
+	copyAiBtn.BorderSizePixel = 0
+	copyAiBtn.Parent = footerBar
+	addCorner(copyAiBtn, 6)
+	addStroke(copyAiBtn, COL_EMERALD, 1, 0.25)
+
+	local saveAiBtn = Instance.new("TextButton")
+	saveAiBtn.LayoutOrder = 2
+	saveAiBtn.Size = UDim2.fromOffset(64, 24)
+	saveAiBtn.BackgroundColor3 = COL_EMERALD
+	saveAiBtn.TextColor3 = Color3.fromRGB(7, 15, 12)
+	saveAiBtn.Font = Enum.Font.GothamBold
+	saveAiBtn.TextSize = 10
+	saveAiBtn.Text = "Lưu"
+	saveAiBtn.BorderSizePixel = 0
+	saveAiBtn.Parent = footerBar
+	addCorner(saveAiBtn, 6)
+
+	copyAiBtn.MouseButton1Click:Connect(function()
+		local ok = copyToClipboard(bodyLbl.Text)
+		copyAiBtn.Text = ok and "Đã chép!" or "Lỗi chép"
+		statusLbl1.TextColor3 = ok and COL_EMERALD_HI or Color3.fromRGB(251, 113, 133)
+		statusLbl1.Text = ok and "📋 Đã sao chép câu trả lời AI." or "Executor không hỗ trợ clipboard."
+		task.delay(1.2, function()
+			if copyAiBtn and copyAiBtn.Parent then
+				copyAiBtn.Text = "Sao chép"
+			end
+		end)
+	end)
+
+	saveAiBtn.MouseButton1Click:Connect(function()
+		local fileName = "gau_ai_" .. os.date("%H%M%S")
+		local ok, msg = saveToAiGauModsStudio(fileName, bodyLbl.Text)
+		saveAiBtn.Text = ok and "Đã lưu!" or "Lỗi lưu"
+		statusLbl1.TextColor3 = ok and COL_EMERALD_HI or Color3.fromRGB(251, 113, 133)
+		statusLbl1.Text = (ok and "✅ " or "❌ ") .. msg
+		task.delay(1.2, function()
+			if saveAiBtn and saveAiBtn.Parent then
+				saveAiBtn.Text = "Lưu"
+			end
+		end)
+	end)
+
+	task.defer(function()
+		chatScroll.CanvasPosition = Vector2.new(0, math.max(0, chatLayout.AbsoluteContentSize.Y))
+	end)
+end
+
+appendAiReplyCard("Gemini • " .. GEMINI_MODEL, "Google AI Studio sẵn sàng (" .. GEMINI_MODEL .. "). Bấm [🔌 Test API] để kiểm tra kết nối hoặc nhập câu hỏi bên dưới.")
+
+-- Ô nhập chat gọn sạch (không có icon micro thừa), kèm nút Gửi
+local chatBox = Instance.new("TextBox")
+chatBox.Size = UDim2.new(1, -78, 0, 30)
+chatBox.Position = UDim2.new(0, 0, 1, -30)
+chatBox.BackgroundColor3 = COL_CARD
+chatBox.TextColor3 = COL_TEXT_MAIN
+chatBox.PlaceholderText = "Hỏi Gemini về Lua / Delta / GAU STUDIO..."
+chatBox.PlaceholderColor3 = COL_TEXT_MUTED
+chatBox.Font = Enum.Font.Gotham
+chatBox.TextSize = 11
+chatBox.ClearTextOnFocus = false
+chatBox.Parent = page3
+addCorner(chatBox, 7)
+addStroke(chatBox, COL_EMERALD, 1, 0.35)
+Instance.new("UIPadding", chatBox).PaddingLeft = UDim.new(0, 8)
+
+local sendChatBtn = Instance.new("TextButton")
+sendChatBtn.Size = UDim2.fromOffset(72, 30)
+sendChatBtn.Position = UDim2.new(1, -72, 1, -30)
+sendChatBtn.BackgroundColor3 = COL_EMERALD
+sendChatBtn.TextColor3 = Color3.fromRGB(7, 15, 12)
+sendChatBtn.Font = Enum.Font.GothamBold
+sendChatBtn.TextSize = 11
+sendChatBtn.Text = "Gửi"
+sendChatBtn.BorderSizePixel = 0
+sendChatBtn.Parent = page3
+addCorner(sendChatBtn, 7)
+
+local isTestingApi = false
+testApiBtn.MouseButton1Click:Connect(function()
+	if isTestingApi then return end
+	applyModelName(modelBox.Text)
+	isTestingApi = true
+	testApiBtn.Text = "⏳..."
+
+	GauGemini.Test(function(ok, reply, ms)
+		isTestingApi = false
+		testApiBtn.Text = "🔌 Test API"
+		if ok then
+			appendAiReplyCard(
+				string.format("Test API • %s (%dms)", GEMINI_MODEL, ms),
+				"Kết nối thành công! Phản hồi: " .. tostring(reply)
+			)
+		else
+			appendAiReplyCard("Test API • Lỗi", tostring(reply))
+		end
+	end)
+end)
+
+local isChatting = false
+sendChatBtn.MouseButton1Click:Connect(function()
+	if isChatting then return end
+	local prompt = chatBox.Text:match("^%s*(.-)%s*$")
+	if prompt == "" then return end
+	applyModelName(modelBox.Text)
+	chatBox.Text = ""
+	appendUserBubble(prompt)
+
+	isChatting = true
+	sendChatBtn.Text = "..."
+
+	task.spawn(function()
+		local ok, reply, ms = GauGemini.Ask(prompt, { isCodeMode = false })
+		isChatting = false
+		sendChatBtn.Text = "Gửi"
+		if ok then
+			appendAiReplyCard(string.format("%s • %dms", GEMINI_MODEL, ms), tostring(reply))
+		else
+			appendAiReplyCard("Lỗi Gemini API", tostring(reply))
+		end
+	end)
+end)
+
+-- ============================================================================
+-- 7. KÉO THẢ CỬA SỔ & NÚT NỔI TRÊN MOBILE / PC
+-- ============================================================================
+local draggingWin = false
+local dragStartPos, winStartPos
+
+topBar.InputBegan:Connect(function(inp)
+	if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+		draggingWin = true
+		dragStartPos = inp.Position
+		winStartPos = mainWin.Position
+	end
+end)
+
+hideBtn.MouseButton1Click:Connect(function()
+	mainWin.Visible = false
+end)
+
+local draggingPill = false
+local pillMoved = false
+local pillStartPos, pillOrigPos
+
+togglePill.InputBegan:Connect(function(inp)
+	if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+		draggingPill = true
+		pillMoved = false
+		pillStartPos = inp.Position
+		pillOrigPos = togglePill.Position
+	end
+end)
+
+UserInputService.InputChanged:Connect(function(inp)
+	if inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch then
+		if draggingWin then
+			local delta = inp.Position - dragStartPos
+			mainWin.Position = UDim2.new(
+				winStartPos.X.Scale,
+				winStartPos.X.Offset + delta.X,
+				winStartPos.Y.Scale,
+				winStartPos.Y.Offset + delta.Y
+			)
+		end
+		if draggingPill then
+			local delta = inp.Position - pillStartPos
+			if delta.Magnitude > 8 then
+				pillMoved = true
+			end
+			togglePill.Position = UDim2.new(
+				pillOrigPos.X.Scale,
+				pillOrigPos.X.Offset + delta.X,
+				pillOrigPos.Y.Scale,
+				pillOrigPos.Y.Offset + delta.Y
+			)
+		end
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(inp)
+	if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+		draggingWin = false
+		if draggingPill then
+			draggingPill = false
+			if not pillMoved then
+				mainWin.Visible = not mainWin.Visible
+			end
+		end
+	end
+end)
