@@ -1,0 +1,1838 @@
+-- ==============================================================================
+-- [ BITE BY SYNTAX - STEAL AN EGG (VIETNAMESE COMPLETE EDITION) ]
+-- Tích hợp đầy đủ nút bấm / công tắc điều khiển trên giao diện chính (SyntaxisLib)
+-- ==============================================================================
+
+local Services = setmetatable({}, {
+	__index = function(self, name)
+		local ok, service = pcall(function()
+			return game:GetService(name)
+		end)
+		if ok and service then
+			rawset(self, name, service)
+			return service
+		end
+		return nil
+	end
+})
+
+local Players = Services.Players
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+-- ==============================================================================
+-- [ QUẢN LÝ CẤU HÌNH & LƯU TRỮ ]
+-- ==============================================================================
+local CONFIG_FILE = "SyntaxHub_Config.json"
+
+local defaultSettings = {
+	AutoSteal = false,
+	FastSteal = false,
+	AutoReturnBase = true,
+	AutoTreadmill = false,
+	AutoUpgradeTreadmill = false,
+	AutoUpgradeBase = false,
+	SpeedMultiplier = 32,
+	SelectedAreas = {},
+	MinRarity = "All",
+	HelperEnabled = false,
+	InfiniteJump = false,
+	EggESP = false,
+	ESPMinRarity = false,
+	AntiRagdollCarry = false,
+	AntiGuard = false,
+	AntiAFK = true,
+	AutoServerHop = false,
+	HopNoEggChecks = 16,
+	InstantGrab = false,
+	InstantGrabRange = 35,
+	AutoSellLowRarity = false,
+	AutoSellMaxRarity = "Rare",
+	AutoUFO = false,
+	AutoCatchButterflies = false,
+	AutoWispQuests = false
+}
+
+local function deepCopy(tbl)
+	if type(tbl) ~= "table" then return tbl end
+	local copy = {}
+	for k, v in pairs(tbl) do
+		copy[k] = deepCopy(v)
+	end
+	return copy
+end
+
+local function loadSettings()
+	local cfg = deepCopy(defaultSettings)
+	if typeof(isfile) == "function" and typeof(readfile) == "function" and isfile(CONFIG_FILE) then
+		local ok, raw = pcall(readfile, CONFIG_FILE)
+		if ok and type(raw) == "string" and #raw > 0 then
+			local decOk, decoded = pcall(function()
+				return Services.HttpService:JSONDecode(raw)
+			end)
+			if decOk and type(decoded) == "table" then
+				for k, v in pairs(decoded) do
+					cfg[k] = v
+				end
+			end
+		end
+	end
+	return cfg
+end
+
+local currentSettings = loadSettings()
+
+getgenv().config = getgenv().config or {}
+local function syncGlobalConfig()
+	local g = getgenv().config
+	g.autoSteal = currentSettings.AutoSteal == true
+	g.fastSteal = currentSettings.FastSteal == true
+	g.autoReturnBase = currentSettings.AutoReturnBase ~= false
+	g.autoTreadmill = currentSettings.AutoTreadmill == true
+	g.autoUpgradeTreadmill = currentSettings.AutoUpgradeTreadmill == true
+	g.autoUpgradeBase = currentSettings.AutoUpgradeBase == true
+	g.speedMultiplier = tonumber(currentSettings.SpeedMultiplier) or 32
+	g.selectedAreas = type(currentSettings.SelectedAreas) == "table" and currentSettings.SelectedAreas or {}
+	g.minRarity = currentSettings.MinRarity or "All"
+	g.helperEnabled = currentSettings.HelperEnabled == true
+	g.infiniteJump = currentSettings.InfiniteJump == true
+	g.eggESP = currentSettings.EggESP == true
+	g.espMinRarity = currentSettings.ESPMinRarity == true
+	g.antiRagdollCarry = currentSettings.AntiRagdollCarry == true
+	g.antiGuard = currentSettings.AntiGuard == true
+	g.antiAFK = currentSettings.AntiAFK ~= false
+	g.autoServerHop = currentSettings.AutoServerHop == true
+	g.hopNoEggChecks = tonumber(currentSettings.HopNoEggChecks) or 16
+	g.instantGrab = currentSettings.InstantGrab == true
+	g.instantGrabRange = tonumber(currentSettings.InstantGrabRange) or 35
+	g.autoSellLowRarity = currentSettings.AutoSellLowRarity == true
+	g.autoSellMaxRarity = currentSettings.AutoSellMaxRarity or "Rare"
+	g.autoUFO = currentSettings.AutoUFO == true
+	g.autoCatchButterflies = currentSettings.AutoCatchButterflies == true
+	g.autoWispQuests = currentSettings.AutoWispQuests == true
+end
+syncGlobalConfig()
+
+local function saveStuff()
+	syncGlobalConfig()
+	if typeof(writefile) == "function" then
+		pcall(function()
+			local encoded = Services.HttpService:JSONEncode(currentSettings)
+			writefile(CONFIG_FILE, encoded)
+		end)
+	end
+end
+
+local function safeCall(tag, fn, ...)
+	local ok, res = pcall(fn, ...)
+	if not ok then
+		warn(string.format("[SyntaxHub][%s] %s", tostring(tag), tostring(res)))
+		return nil
+	end
+	return res
+end
+
+-- ==============================================================================
+-- [ TƯƠNG THÍCH EXECUTOR & TIỆN ÍCH CHUNG ]
+-- ==============================================================================
+local UniversalCompat = {}
+
+function UniversalCompat.FireProximityPrompt(prompt)
+	if not prompt or not prompt:IsA("ProximityPrompt") then return false end
+	local fired = false
+	pcall(function()
+		prompt.HoldDuration = 0
+		prompt.RequiresLineOfSight = false
+	end)
+	if typeof(fireproximityprompt) == "function" then
+		local ok = pcall(fireproximityprompt, prompt)
+		if ok then fired = true end
+	end
+	if not fired then
+		pcall(function()
+			prompt:InputHoldBegin()
+			task.wait(0.02)
+			prompt:InputHoldEnd()
+			fired = true
+		end)
+	end
+	return fired
+end
+
+function UniversalCompat.FireTouch(partA, partB)
+	if not partA or not partB then return false end
+	if typeof(firetouchinterest) == "function" then
+		pcall(firetouchinterest, partA, partB, 0)
+		task.wait(0.01)
+		pcall(firetouchinterest, partA, partB, 1)
+		return true
+	end
+	return false
+end
+
+local State = {
+	isStealingActive = false,
+	currentStealSession = 0,
+	forcedTargetUid = nil,
+	lastManualCancelTime = 0,
+	holdingCache = false,
+	lastHoldingCheck = 0
+}
+
+local function abortStealRoutine()
+	State.currentStealSession = State.currentStealSession + 1
+	State.isStealingActive = false
+	State.forcedTargetUid = nil
+end
+
+local function getAliveRig()
+	local char = LocalPlayer.Character
+	if not char or not char.Parent then return nil, nil, nil end
+	local root = char:FindFirstChild("HumanoidRootPart")
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if not root or not hum or hum.Health <= 0 then return nil, nil, nil end
+	return char, root, hum
+end
+
+local function setCollisions(enabled)
+	local char = LocalPlayer.Character
+	if not char then return end
+	for _, desc in ipairs(char:GetDescendants()) do
+		if desc:IsA("BasePart") and desc.Name ~= "HumanoidRootPart" then
+			pcall(function()
+				desc.CanCollide = enabled
+			end)
+		end
+	end
+end
+
+local function isHoldingEgg()
+	local now = os.clock()
+	if now - State.lastHoldingCheck < 0.12 then
+		return State.holdingCache
+	end
+	State.lastHoldingCheck = now
+
+	local char = LocalPlayer.Character
+	if not char then
+		State.holdingCache = false
+		return false
+	end
+
+	for _, child in ipairs(char:GetChildren()) do
+		if child:IsA("Tool") then
+			local n = string.lower(child.Name)
+			if string.find(n, "egg", 1, true) or child:GetAttribute("IsFieldEgg") or child:GetAttribute("EggUid") then
+				State.holdingCache = true
+				return true
+			end
+		end
+	end
+
+	local heldAttr = LocalPlayer:GetAttribute("CarryingEgg") or LocalPlayer:GetAttribute("HoldingEgg") or char:GetAttribute("CarryingEgg")
+	if heldAttr == true or (type(heldAttr) == "string" and #heldAttr > 0) then
+		State.holdingCache = true
+		return true
+	end
+
+	State.holdingCache = false
+	return false
+end
+
+local function isMapClosed()
+	return false
+end
+
+local function getSaveData()
+	local leaderstats = LocalPlayer:FindFirstChild("leaderstats")
+	local data = {
+		Inventory = {},
+		Cash = 0
+	}
+	if leaderstats then
+		local cashVal = leaderstats:FindFirstChild("Cash") or leaderstats:FindFirstChild("Coins") or leaderstats:FindFirstChild("Money")
+		if cashVal and cashVal:IsA("ValueBase") then
+			data.Cash = tonumber(cashVal.Value) or 0
+		end
+	end
+	for _, child in ipairs(LocalPlayer:GetChildren()) do
+		if child:IsA("Folder") and (string.find(string.lower(child.Name), "inventory") or string.find(string.lower(child.Name), "pet") or string.find(string.lower(child.Name), "egg")) then
+			for _, item in ipairs(child:GetChildren()) do
+				data.Inventory[item.Name] = {
+					Uid = item.Name,
+					Name = item:GetAttribute("DisplayName") or item.Name,
+					Rarity = item:GetAttribute("Rarity"),
+					AssetCategory = item:GetAttribute("AssetCategory") or item:GetAttribute("Category"),
+					IsFavorite = item:GetAttribute("IsFavorite") == true,
+					InFuse = item:GetAttribute("InFuse") == true,
+					Equipped = item:GetAttribute("Equipped") == true
+				}
+			end
+		end
+	end
+	return data
+end
+
+-- ==============================================================================
+-- [ DỮ LIỆU ĐỘ HIẾM, TRỨNG & MODULE GAME ]
+-- ==============================================================================
+local GameModules = { Cache = {} }
+function GameModules:Get(name)
+	if self.Cache[name] then return self.Cache[name] end
+	local rs = Services.ReplicatedStorage
+	if not rs then return nil end
+	local found = rs:FindFirstChild(name, true)
+	if found and found:IsA("ModuleScript") then
+		local ok, mod = pcall(require, found)
+		if ok and type(mod) == "table" then
+			self.Cache[name] = mod
+			return mod
+		end
+	end
+	return nil
+end
+
+local Remotes = {
+	AskFieldEggCarry = Services.ReplicatedStorage and Services.ReplicatedStorage:FindFirstChild("AskFieldEggCarry", true)
+}
+
+local EggState = GameModules:Get("EggState") or {}
+
+local MasterRegistry = {
+	RarityRanks = {
+		Common = 1,
+		Uncommon = 2,
+		SuperRare = 2,
+		Rare = 3,
+		Epic = 4,
+		Legendary = 5,
+		Mythic = 6,
+		Rainbow = 7,
+		Cosmic = 8,
+		Secret = 9,
+		Limited = 10,
+		Eternal = 11,
+		Divine = 12,
+		Transcendent = 13
+	},
+	PetDatabase = {}
+}
+
+function MasterRegistry:Lookup(key)
+	if not key then return "Common", 1 end
+	if type(key) == "table" then
+		local rName = tostring(key.DisplayName or key._id or key.Name or "Common")
+		local rank = tonumber(key.RarityNumber or key.Rank) or self.RarityRanks[rName] or 1
+		return rName, rank
+	end
+	local sKey = tostring(key)
+	if self.RarityRanks[sKey] then
+		return sKey, self.RarityRanks[sKey]
+	end
+	local entry = self.PetDatabase[sKey]
+	if type(entry) == "table" then
+		local rName = tostring(entry.Rarity or entry.RarityName or "Common")
+		local rank = tonumber(entry.Rank) or self.RarityRanks[rName] or 1
+		return rName, rank
+	end
+	return sKey, 1
+end
+
+local function getMinRequiredScore()
+	local chosen = tostring((getgenv().config and getgenv().config.minRarity) or "All")
+	if chosen == "All" or chosen == "Tất Cả" then
+		return 1
+	end
+	return MasterRegistry.RarityRanks[chosen] or 1
+end
+
+local function getFieldEggRecords()
+	local list = {}
+	local slotsFolder = Services.Workspace:FindFirstChild("AreaEggSlotsClient")
+	if slotsFolder then
+		for _, item in ipairs(slotsFolder:GetChildren()) do
+			local uid = item:GetAttribute("Uid") or item.Name
+			local pos = nil
+			pcall(function()
+				pos = item:IsA("BasePart") and item.Position or item:GetPivot().Position
+			end)
+			if pos then
+				list[uid] = {
+					Uid = uid,
+					Name = item:GetAttribute("EggName") or item:GetAttribute("DisplayName") or item.Name,
+					AssetCategory = item:GetAttribute("AssetCategory") or item:GetAttribute("Category") or item:GetAttribute("EggName") or item.Name,
+					Rarity = item:GetAttribute("Rarity") or "Common",
+					Area = item:GetAttribute("Area") or "Default",
+					Rate = tonumber(item:GetAttribute("Rate") or item:GetAttribute("Income")) or 0,
+					Position = pos,
+					State = item:GetAttribute("State") or "Slot"
+				}
+			end
+		end
+	end
+
+	for _, child in ipairs(Services.Workspace:GetChildren()) do
+		if string.find(string.lower(child.Name), "egg", 1, true) and not list[child.Name] then
+			local pos = nil
+			pcall(function()
+				pos = child:IsA("BasePart") and child.Position or child:GetPivot().Position
+			end)
+			if pos then
+				list[child.Name] = {
+					Uid = child.Name,
+					Name = child:GetAttribute("EggName") or child.Name,
+					AssetCategory = child:GetAttribute("AssetCategory") or child:GetAttribute("EggName") or child.Name,
+					Rarity = child:GetAttribute("Rarity") or "Common",
+					Area = child:GetAttribute("Area") or "Default",
+					Rate = tonumber(child:GetAttribute("Rate")) or 0,
+					Position = pos,
+					State = "Dropped"
+				}
+			end
+		end
+	end
+
+	return list
+end
+
+local function getBestEgg()
+	local records = getFieldEggRecords()
+	local _, root = getAliveRig()
+	local minScore = getMinRequiredScore()
+	local selectedAreas = (getgenv().config and getgenv().config.selectedAreas) or {}
+	local hasAreaFilter = false
+	for _, active in pairs(selectedAreas) do
+		if active then hasAreaFilter = true break end
+	end
+
+	local best = nil
+	local bestScore = -1
+
+	for uid, rec in pairs(records) do
+		if type(rec) == "table" and string.sub(tostring(uid), 1, 12) ~= "FirstAreaEgg" then
+			local allowedArea = true
+			if hasAreaFilter then
+				allowedArea = selectedAreas[tostring(rec.Area or "Default")] == true
+			end
+
+			local _, rRank = MasterRegistry:Lookup(rec.Rarity)
+			if not rRank or rRank <= 1 then
+				local _, catRank = MasterRegistry:Lookup(rec.AssetCategory)
+				rRank = math.max(rRank or 1, catRank or 1)
+			end
+
+			if allowedArea and rRank >= minScore then
+				local rate = tonumber(rec.Rate) or 0
+				local distPenalty = 0
+				if root and rec.Position then
+					distPenalty = (rec.Position - root.Position).Magnitude * 0.1
+				end
+				local score = (rRank * 100000) + rate - distPenalty
+				if score > bestScore then
+					bestScore = score
+					best = {
+						Uid = uid,
+						Name = rec.Name,
+						Rarity = rec.Rarity,
+						Area = rec.Area,
+						Rate = rate,
+						Position = rec.Position
+					}
+				end
+			end
+		end
+	end
+
+	return best
+end
+
+-- ==============================================================================
+-- [ BỘ LẬP LỊCH TÁC VỤ NỀN (WORKER SCHEDULER) ]
+-- ==============================================================================
+local WorkerScheduler = {
+	Tasks = {},
+	Started = false
+}
+
+function WorkerScheduler:Register(name, interval, fn)
+	self.Tasks[name] = {
+		Interval = interval or 0.5,
+		LastRun = 0,
+		Fn = fn
+	}
+end
+
+function WorkerScheduler:Start()
+	if self.Started then return end
+	self.Started = true
+	task.spawn(function()
+		while true do
+			local now = os.clock()
+			for name, taskInfo in pairs(self.Tasks) do
+				if now - taskInfo.LastRun >= taskInfo.Interval then
+					taskInfo.LastRun = now
+					safeCall("Worker." .. tostring(name), taskInfo.Fn)
+				end
+			end
+			task.wait(0.1)
+		end
+	end)
+end
+
+-- ==============================================================================
+-- [ 1. NHẢY VÔ HẠN (INFINITE JUMP) ]
+-- ==============================================================================
+local _infiniteJumpBound = false
+
+local function bindInfiniteJump()
+	if _infiniteJumpBound then return end
+	_infiniteJumpBound = true
+
+	Services.UserInputService.JumpRequest:Connect(function()
+		if not (getgenv().config and getgenv().config.infiniteJump == true) then
+			return
+		end
+		local _, _, hum = getAliveRig()
+		if hum and hum.Health > 0 then
+			pcall(function()
+				hum:ChangeState(Enum.HumanoidStateType.Jumping)
+			end)
+		end
+	end)
+end
+bindInfiniteJump()
+
+-- ==============================================================================
+-- [ 2. ESP TRỨNG XUYÊN TƯỜNG (EGG ESP) ]
+-- ==============================================================================
+local EggESPManager = {
+	ActiveObjects = {},
+	RarityColors = {
+		Common = Color3.fromRGB(185, 195, 210),
+		Uncommon = Color3.fromRGB(95, 215, 130),
+		SuperRare = Color3.fromRGB(95, 215, 130),
+		Rare = Color3.fromRGB(85, 170, 255),
+		Epic = Color3.fromRGB(185, 105, 255),
+		Legendary = Color3.fromRGB(255, 195, 65),
+		Mythic = Color3.fromRGB(255, 85, 125),
+		Rainbow = Color3.fromRGB(255, 125, 225),
+		Cosmic = Color3.fromRGB(115, 235, 255),
+		Secret = Color3.fromRGB(255, 65, 65),
+		Limited = Color3.fromRGB(255, 150, 50),
+		Eternal = Color3.fromRGB(255, 235, 130),
+		Divine = Color3.fromRGB(255, 250, 190),
+		Transcendent = Color3.fromRGB(255, 255, 255)
+	}
+}
+
+function EggESPManager:GetRarityColor(rarityName)
+	return self.RarityColors[tostring(rarityName)] or Color3.fromRGB(92, 170, 255)
+end
+
+function EggESPManager:FindEggInstance(uid)
+	if not uid then return nil end
+	local direct = Services.Workspace:FindFirstChild(uid)
+	if direct then return direct end
+	local slots = Services.Workspace:FindFirstChild("AreaEggSlotsClient")
+	if slots then
+		local slotObj = slots:FindFirstChild(uid)
+		if slotObj then return slotObj end
+	end
+	return nil
+end
+
+function EggESPManager:Remove(uid)
+	local entry = self.ActiveObjects[uid]
+	if not entry then return end
+	if entry.Highlight and entry.Highlight.Parent then
+		pcall(function() entry.Highlight:Destroy() end)
+	end
+	if entry.Billboard and entry.Billboard.Parent then
+		pcall(function() entry.Billboard:Destroy() end)
+	end
+	self.ActiveObjects[uid] = nil
+end
+
+function EggESPManager:ClearAll()
+	for uid in pairs(self.ActiveObjects) do
+		self:Remove(uid)
+	end
+end
+
+function EggESPManager:Update()
+	if not (getgenv().config and getgenv().config.eggESP == true) then
+		if next(self.ActiveObjects) ~= nil then
+			self:ClearAll()
+		end
+		return
+	end
+
+	local records = getFieldEggRecords()
+	if not records or type(records) ~= "table" then return end
+
+	local _, root = getAliveRig()
+	local minScore = (getgenv().config.espMinRarity == true) and getMinRequiredScore() or 1
+	local assetsMod = GameModules:Get("Assets")
+	local assetsDir = assetsMod and assetsMod.Directory
+	local seenUids = {}
+
+	for keyUid, record in pairs(records) do
+		if type(record) == "table" then
+			local uid = (type(record.Uid) == "string" and record.Uid) or (type(keyUid) == "string" and keyUid) or nil
+			if uid and string.sub(uid, 1, 12) ~= "FirstAreaEgg" and (record.State == "Slot" or record.State == "Dropped" or record.State == nil) then
+				local cat = tostring(record.AssetCategory or record.Category or record.Name or "Unknown")
+				local assetData = (assetsDir and assetsDir[cat]) or MasterRegistry.PetDatabase[cat] or {}
+				local displayName = tostring(assetData.DisplayName or cat)
+				local rarityData = (type(assetData.Rarity) == "table" and assetData.Rarity) or {}
+				local rarityName = tostring(rarityData.DisplayName or rarityData._id or assetData.Rarity or record.Rarity or "Common")
+				local rarityRank = tonumber(rarityData.RarityNumber or rarityData.Rank or assetData.Rank) or (MasterRegistry.RarityRanks and MasterRegistry.RarityRanks[rarityName]) or 1
+
+				if rarityRank >= minScore then
+					local eggObj = self:FindEggInstance(uid)
+					if eggObj and eggObj.Parent then
+						seenUids[uid] = true
+						local color = self:GetRarityColor(rarityName)
+						local entry = self.ActiveObjects[uid]
+
+						if not entry or entry.Target ~= eggObj or not entry.Highlight or not entry.Highlight.Parent then
+							self:Remove(uid)
+
+							local hl = Instance.new("Highlight")
+							hl.Name = "SyntaxEggHighlight"
+							hl.Adornee = eggObj
+							hl.FillColor = color
+							hl.FillTransparency = 0.72
+							hl.OutlineColor = color
+							hl.OutlineTransparency = 0.05
+							hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+							hl.Parent = eggObj
+
+							local adorneePart = eggObj:IsA("BasePart") and eggObj or eggObj:FindFirstChildWhichIsA("BasePart", true)
+							local bb = Instance.new("BillboardGui")
+							bb.Name = "SyntaxEggTag"
+							bb.Adornee = adorneePart or eggObj
+							bb.Size = UDim2.fromOffset(185, 44)
+							bb.StudsOffset = Vector3.new(0, 3.2, 0)
+							bb.AlwaysOnTop = true
+							bb.MaxDistance = 2500
+							bb.Parent = eggObj
+
+							local label = Instance.new("TextLabel")
+							label.Name = "InfoLabel"
+							label.Size = UDim2.fromScale(1, 1)
+							label.BackgroundTransparency = 1
+							label.Font = Enum.Font.GothamBold
+							label.TextSize = 12
+							label.TextColor3 = color
+							label.TextStrokeTransparency = 0.25
+							label.TextStrokeColor3 = Color3.fromRGB(10, 12, 18)
+							label.Parent = bb
+
+							entry = { Highlight = hl, Billboard = bb, Label = label, Target = eggObj }
+							self.ActiveObjects[uid] = entry
+						end
+
+						local distText = ""
+						if root then
+							local ok, pos = pcall(function() return eggObj:GetPivot().Position end)
+							if ok and pos then
+								distText = string.format(" [%dm]", math.floor((pos - root.Position).Magnitude))
+							end
+						end
+						if entry.Label then
+							entry.Label.Text = string.format("%s\n[%s]%s", displayName, rarityName, distText)
+						end
+					end
+				end
+			end
+		end
+	end
+
+	for uid in pairs(self.ActiveObjects) do
+		if not seenUids[uid] then
+			self:Remove(uid)
+		end
+	end
+end
+
+-- ==============================================================================
+-- [ 3. CHỐNG NGÃ & BẢO VỆ VÁC TRỨNG (ANTI-RAGDOLL & CARRY PROTECTION) ]
+-- ==============================================================================
+local CarryProtectionManager = {
+	SteppedConn = nil,
+	StateConn = nil,
+	DescendantConn = nil,
+	BoundCharacter = nil
+}
+
+function CarryProtectionManager:IsEnabled()
+	return getgenv().config and getgenv().config.antiRagdollCarry == true
+end
+
+function CarryProtectionManager:EnforceCharacterStability(char)
+	if not char or not self:IsEnabled() then return end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	local root = char:FindFirstChild("HumanoidRootPart")
+	if not hum or hum.Health <= 0 then return end
+
+	local blockedStates = {
+		Enum.HumanoidStateType.FallingDown,
+		Enum.HumanoidStateType.Ragdoll,
+		Enum.HumanoidStateType.Physics
+	}
+	for _, st in ipairs(blockedStates) do
+		pcall(function() hum:SetStateEnabled(st, false) end)
+	end
+
+	local curState = hum:GetState()
+	if curState == Enum.HumanoidStateType.FallingDown
+		or curState == Enum.HumanoidStateType.Ragdoll
+		or curState == Enum.HumanoidStateType.Physics then
+		pcall(function()
+			hum.PlatformStand = false
+			hum:ChangeState(Enum.HumanoidStateType.Running)
+		end)
+	end
+
+	for _, desc in ipairs(char:GetDescendants()) do
+		if not desc:FindFirstAncestorWhichIsA("Tool") then
+			if desc:IsA("BallSocketConstraint")
+				or desc:IsA("HingeConstraint")
+				or (desc:IsA("NoCollisionConstraint") and string.find(desc.Name, "Ragdoll", 1, true)) then
+				pcall(function() desc:Destroy() end)
+			elseif desc:IsA("Motor6D") and not desc.Enabled then
+				desc.Enabled = true
+			end
+		end
+	end
+
+	if root and isHoldingEgg() then
+		local angVel = root.AssemblyAngularVelocity
+		if angVel.Magnitude > 5 then
+			root.AssemblyAngularVelocity = Vector3.zero
+		end
+
+		local linVel = root.AssemblyLinearVelocity
+		if not State.isStealingActive and linVel.Y > 65 then
+			root.AssemblyLinearVelocity = Vector3.new(linVel.X * 0.25, 0, linVel.Z * 0.25)
+		end
+
+		for _, part in ipairs(char:GetDescendants()) do
+			if part:IsA("BasePart") and part.CanCollide then
+				part.CanCollide = false
+			end
+		end
+	end
+end
+
+function CarryProtectionManager:BindCharacter(char)
+	if not char or self.BoundCharacter == char then return end
+	self.BoundCharacter = char
+
+	if self.StateConn then pcall(function() self.StateConn:Disconnect() end) end
+	if self.DescendantConn then pcall(function() self.DescendantConn:Disconnect() end) end
+
+	local hum = char:WaitForChild("Humanoid", 5)
+	if hum then
+		self.StateConn = hum.StateChanged:Connect(function(_, newState)
+			if not self:IsEnabled() then return end
+			if newState == Enum.HumanoidStateType.FallingDown
+				or newState == Enum.HumanoidStateType.Ragdoll
+				or newState == Enum.HumanoidStateType.Physics then
+				pcall(function()
+					hum.PlatformStand = false
+					hum:ChangeState(Enum.HumanoidStateType.Running)
+				end)
+			end
+		end)
+	end
+
+	self.DescendantConn = char.DescendantAdded:Connect(function(desc)
+		if not self:IsEnabled() then return end
+		if desc:FindFirstAncestorWhichIsA("Tool") then return end
+		if desc:IsA("BallSocketConstraint")
+			or desc:IsA("HingeConstraint")
+			or (desc:IsA("NoCollisionConstraint") and string.find(desc.Name, "Ragdoll", 1, true)) then
+			task.defer(function()
+				if desc and desc.Parent then
+					pcall(function() desc:Destroy() end)
+				end
+			end)
+		end
+	end)
+end
+
+function CarryProtectionManager:Start()
+	if self.SteppedConn then return end
+	if LocalPlayer.Character then
+		self:BindCharacter(LocalPlayer.Character)
+	end
+	LocalPlayer.CharacterAdded:Connect(function(newChar)
+		self:BindCharacter(newChar)
+	end)
+	self.SteppedConn = Services.RunService.Stepped:Connect(function()
+		if self:IsEnabled() and LocalPlayer.Character then
+			self:EnforceCharacterStability(LocalPlayer.Character)
+		end
+	end)
+end
+CarryProtectionManager:Start()
+
+-- ==============================================================================
+-- [ 4. CHỐNG TREO MÁY (ANTI-AFK) & ĐỔI SERVER (SERVER HOP) ]
+-- ==============================================================================
+local AntiAFKManager = {
+	Conn = nil,
+	Started = false
+}
+
+function AntiAFKManager:IsEnabled()
+	return getgenv().config and getgenv().config.antiAFK == true
+end
+
+function AntiAFKManager:Pulse()
+	if not self:IsEnabled() then return end
+	pcall(function()
+		local VirtualUser = Services.VirtualUser
+		if VirtualUser then
+			local cam = Services.Workspace.CurrentCamera
+			local cf = cam and cam.CFrame or CFrame.new()
+			VirtualUser:CaptureController()
+			VirtualUser:ClickButton2(Vector2.new(0, 0), cf)
+		end
+	end)
+end
+
+function AntiAFKManager:Start()
+	if self.Started then return end
+	self.Started = true
+
+	self.Conn = LocalPlayer.Idled:Connect(function()
+		if self:IsEnabled() then
+			self:Pulse()
+		end
+	end)
+
+	task.spawn(function()
+		while task.wait(720) do
+			if self:IsEnabled() and not State.isStealingActive and not isHoldingEgg() then
+				self:Pulse()
+			end
+		end
+	end)
+end
+AntiAFKManager:Start()
+
+local ServerHopManager = {
+	IsHopping = false,
+	NoEggStreak = 0,
+	LastHopAttempt = 0
+}
+
+function ServerHopManager:FetchPublicServers(maxPages)
+	local servers = {}
+	local reqFunc = (typeof(http_request) == "function" and http_request)
+		or (typeof(request) == "function" and request)
+		or (syn and typeof(syn.request) == "function" and syn.request)
+
+	if not reqFunc then return servers end
+
+	local placeId = game.PlaceId
+	local cursor = ""
+	local pages = maxPages or 3
+
+	for _ = 1, pages do
+		local url = string.format(
+			"https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=100%s",
+			placeId,
+			(cursor ~= "" and ("&cursor=" .. cursor) or "")
+		)
+		local ok, res = pcall(reqFunc, { Url = url, Method = "GET" })
+		if not ok or not res or res.StatusCode ~= 200 or not res.Body then
+			break
+		end
+
+		local decOk, decoded = pcall(Services.HttpService.JSONDecode, Services.HttpService, res.Body)
+		if not decOk or type(decoded) ~= "table" or type(decoded.data) ~= "table" then
+			break
+		end
+
+		for _, srv in ipairs(decoded.data) do
+			if type(srv) == "table" and srv.id and tostring(srv.id) ~= tostring(game.JobId) then
+				local playing = tonumber(srv.playing) or 0
+				local maxPlayers = tonumber(srv.maxPlayers) or 0
+				if maxPlayers > 0 and playing < maxPlayers then
+					table.insert(servers, tostring(srv.id))
+				end
+			end
+		end
+
+		if decoded.nextPageCursor and tostring(decoded.nextPageCursor) ~= "" then
+			cursor = tostring(decoded.nextPageCursor)
+		else
+			break
+		end
+	end
+
+	return servers
+end
+
+function ServerHopManager:Hop(force)
+	if self.IsHopping then return end
+	if not force and (os.clock() - self.LastHopAttempt < 12) then return end
+	if isHoldingEgg() or State.isStealingActive then return end
+
+	self.IsHopping = true
+	self.LastHopAttempt = os.clock()
+	self.NoEggStreak = 0
+
+	abortStealRoutine()
+
+	local placeId = game.PlaceId
+	local candidates = self:FetchPublicServers(3)
+
+	if #candidates > 0 then
+		for _ = 1, math.min(5, #candidates) do
+			local idx = math.random(1, #candidates)
+			local targetJobId = table.remove(candidates, idx)
+			local ok = pcall(function()
+				Services.TeleportService:TeleportToPlaceInstance(placeId, targetJobId, LocalPlayer)
+			end)
+			if ok then
+				task.wait(2.5)
+			end
+		end
+	end
+
+	pcall(function()
+		Services.TeleportService:Teleport(placeId, LocalPlayer)
+	end)
+
+	task.delay(6, function()
+		self.IsHopping = false
+	end)
+end
+
+function ServerHopManager:CheckAutoHop()
+	if not (getgenv().config and getgenv().config.autoServerHop == true) then
+		self.NoEggStreak = 0
+		return
+	end
+	if self.IsHopping or isHoldingEgg() or State.isStealingActive or isMapClosed() then
+		return
+	end
+
+	local targetEgg = getBestEgg()
+	if targetEgg then
+		self.NoEggStreak = 0
+		return
+	end
+
+	self.NoEggStreak = self.NoEggStreak + 1
+	local threshold = tonumber(getgenv().config.hopNoEggChecks) or 16
+	if self.NoEggStreak >= threshold then
+		self:Hop(false)
+	end
+end
+
+-- ==============================================================================
+-- [ 5. NHẶT / CƯỚP TRỨNG TỨC THÌ (INSTANT GRAB / INSTANT STEAL) ]
+-- ==============================================================================
+local InstantGrabManager = {
+	TouchConn = nil,
+	PromptConn = nil,
+	Started = false
+}
+
+function InstantGrabManager:IsEnabled()
+	return getgenv().config and getgenv().config.instantGrab == true
+end
+
+function InstantGrabManager:GetReachRadius()
+	local r = tonumber(getgenv().config and getgenv().config.instantGrabRange) or 35
+	return math.clamp(r, 8, 150)
+end
+
+function InstantGrabManager:TryTriggerPrompt(prompt)
+	if not prompt or not prompt.Parent then return false end
+	pcall(function()
+		prompt.HoldDuration = 0
+		prompt.RequiresLineOfSight = false
+	end)
+	return UniversalCompat.FireProximityPrompt(prompt)
+end
+
+function InstantGrabManager:FindBestPromptNear(uid, targetPos, radius)
+	local bestPrompt = nil
+	local bestDist = radius or self:GetReachRadius()
+
+	local function checkContainer(container)
+		if not container then return end
+		for _, desc in ipairs(container:GetDescendants()) do
+			if desc:IsA("ProximityPrompt") and desc.Enabled then
+				local pPos = nil
+				local par = desc.Parent
+				if par and par:IsA("BasePart") then
+					pPos = par.Position
+				elseif par and par:IsA("Model") then
+					local ok, piv = pcall(function() return par:GetPivot().Position end)
+					if ok then pPos = piv end
+				elseif par and par:IsA("Attachment") then
+					pPos = par.WorldPosition
+				end
+				if pPos and targetPos then
+					local d = (pPos - targetPos).Magnitude
+					if d <= bestDist then
+						bestDist = d
+						bestPrompt = desc
+					end
+				elseif not targetPos then
+					bestPrompt = desc
+					return
+				end
+			end
+		end
+	end
+
+	if uid then
+		local eggModel = Services.Workspace:FindFirstChild(uid)
+			or (Services.Workspace:FindFirstChild("AreaEggSlotsClient") and Services.Workspace.AreaEggSlotsClient:FindFirstChild(uid))
+		checkContainer(eggModel)
+		if bestPrompt then return bestPrompt end
+	end
+
+	if targetPos then
+		local parts = Services.Workspace:GetPartBoundsInRadius(targetPos, bestDist)
+		for _, part in ipairs(parts) do
+			for _, desc in ipairs(part:GetDescendants()) do
+				if desc:IsA("ProximityPrompt") and desc.Enabled then
+					local d = (part.Position - targetPos).Magnitude
+					if d <= bestDist then
+						bestDist = d
+						bestPrompt = desc
+					end
+				end
+			end
+		end
+	end
+
+	return bestPrompt
+end
+
+function InstantGrabManager:GrabEggNow(uid, targetPos, sessionId)
+	if sessionId and sessionId ~= State.currentStealSession then return isHoldingEgg() end
+	local _, root = getAliveRig()
+	if not root then return false end
+
+	local reach = self:GetReachRadius()
+	local eggModel = uid and (
+		Services.Workspace:FindFirstChild(uid)
+		or (Services.Workspace:FindFirstChild("AreaEggSlotsClient") and Services.Workspace.AreaEggSlotsClient:FindFirstChild(uid))
+	)
+
+	if self:IsEnabled() and targetPos and (root.Position - targetPos).Magnitude <= reach then
+		if uid then
+			if Remotes.AskFieldEggCarry then
+				task.spawn(function()
+					safeCall("InstantGrab.AskCarry", Remotes.AskFieldEggCarry.InvokeServer, Remotes.AskFieldEggCarry, { Uid = uid })
+				end)
+			end
+			if EggState and typeof(EggState.CarryFieldEgg) == "function" then
+				safeCall("InstantGrab.ClientCarry", EggState.CarryFieldEgg, uid)
+			end
+		end
+
+		local prompt = self:FindBestPromptNear(uid, targetPos, reach)
+		if prompt then
+			self:TryTriggerPrompt(prompt)
+		end
+
+		if eggModel then
+			for _, desc in ipairs(eggModel:GetDescendants()) do
+				if desc:IsA("BasePart") then
+					UniversalCompat.FireTouch(root, desc)
+				end
+			end
+		end
+	end
+
+	return isHoldingEgg()
+end
+
+function InstantGrabManager:Start()
+	if self.Started then return end
+	self.Started = true
+
+	local promptService = Services.ProximityPromptService
+	if promptService then
+		self.PromptConn = promptService.PromptButtonHoldBegan:Connect(function(prompt, player)
+			if player and player ~= LocalPlayer then return end
+			if self:IsEnabled() and prompt and prompt.Enabled then
+				self:TryTriggerPrompt(prompt)
+			end
+		end)
+	end
+
+	local function bindCharacterTouch(char)
+		if self.TouchConn then
+			pcall(function() self.TouchConn:Disconnect() end)
+			self.TouchConn = nil
+		end
+		local root = char and char:WaitForChild("HumanoidRootPart", 5)
+		if not root then return end
+
+		self.TouchConn = root.Touched:Connect(function(hit)
+			if not self:IsEnabled() or not hit or not hit.Parent then return end
+			local pName = string.lower(hit.Parent.Name)
+			local hName = string.lower(hit.Name)
+			if string.find(pName, "egg", 1, true) or string.find(hName, "egg", 1, true) or (hit.Parent.Parent and hit.Parent.Parent.Name == "AreaEggSlotsClient") then
+				local prompt = hit.Parent:FindFirstChildWhichIsA("ProximityPrompt", true) or hit:FindFirstChildWhichIsA("ProximityPrompt")
+				if prompt then
+					self:TryTriggerPrompt(prompt)
+				end
+				UniversalCompat.FireTouch(root, hit)
+			end
+		end)
+	end
+
+	if LocalPlayer.Character then
+		bindCharacterTouch(LocalPlayer.Character)
+	end
+	LocalPlayer.CharacterAdded:Connect(bindCharacterTouch)
+end
+InstantGrabManager:Start()
+
+local function instantGrabAtPosition(uid, targetPos, sessionId)
+	local grabTimeout = os.clock() + 1.5
+	while os.clock() < grabTimeout do
+		if sessionId and sessionId ~= State.currentStealSession then
+			return false
+		end
+		if isHoldingEgg() then
+			return true
+		end
+		InstantGrabManager:GrabEggNow(uid, targetPos, sessionId)
+		task.wait(0.08)
+	end
+	return isHoldingEgg()
+end
+
+-- ==============================================================================
+-- [ 6. TỰ BÁN ĐỒ BẬC THẤP (AUTO SELL LOW RARITY) ]
+-- ==============================================================================
+local AutoSellLowManager = {
+	LastScanTime = 0,
+	SellRemote = nil,
+	ResolvedRemote = false
+}
+
+function AutoSellLowManager:IsEnabled()
+	return getgenv().config and getgenv().config.autoSellLowRarity == true
+end
+
+function AutoSellLowManager:GetMaxSellRank()
+	local choice = tostring((getgenv().config and getgenv().config.autoSellMaxRarity) or "Rare")
+	if choice == "Common" then
+		return 1
+	elseif choice == "Uncommon" then
+		return 2
+	else
+		return 3
+	end
+end
+
+function AutoSellLowManager:FindSellRemote()
+	if self.SellRemote and self.SellRemote.Parent then
+		return self.SellRemote
+	end
+	if self.ResolvedRemote and self.SellRemote == nil then
+		return nil
+	end
+
+	self.ResolvedRemote = true
+	local keywords = { "sell", "trash", "salvage", "delete", "dispose", "recycle" }
+
+	for _, desc in ipairs(Services.ReplicatedStorage:GetDescendants()) do
+		if desc:IsA("RemoteFunction") or desc:IsA("RemoteEvent") then
+			local lName = string.lower(desc.Name)
+			for _, kw in ipairs(keywords) do
+				if string.find(lName, kw, 1, true) then
+					self.SellRemote = desc
+					return desc
+				end
+			end
+		end
+	end
+
+	return nil
+end
+
+function AutoSellLowManager:IsLowRarityItem(itemData)
+	if type(itemData) ~= "table" then return false end
+	if itemData.IsFavorite == true or itemData.InFuse == true or itemData.Equipped == true then
+		return false
+	end
+
+	local rawCandidate = itemData.Rarity
+		or itemData.RarityName
+		or itemData.AssetCategory
+		or itemData.Category
+		or itemData.Name
+		or itemData.Id
+
+	local rarityName, rank = MasterRegistry:Lookup(rawCandidate)
+	if (not rank or rank <= 1) and itemData.AssetCategory then
+		local r2, rank2 = MasterRegistry:Lookup(itemData.AssetCategory)
+		if rank2 and rank2 > 1 then
+			rarityName, rank = r2, rank2
+		end
+	end
+
+	local maxRank = self:GetMaxSellRank()
+	local lRarity = string.lower(tostring(rarityName or ""))
+	if rank and rank <= maxRank then
+		return true
+	end
+	if maxRank >= 3 and (lRarity == "common" or lRarity == "uncommon" or lRarity == "superrare" or lRarity == "rare") then
+		return true
+	elseif maxRank == 2 and (lRarity == "common" or lRarity == "uncommon" or lRarity == "superrare") then
+		return true
+	elseif maxRank == 1 and lRarity == "common" then
+		return true
+	end
+
+	return false
+end
+
+function AutoSellLowManager:CollectLowRarityUids()
+	local targets = {}
+	local save = getSaveData()
+	if not save or type(save.Inventory) ~= "table" then
+		return targets
+	end
+
+	for uid, item in pairs(save.Inventory) do
+		if type(item) == "table" and self:IsLowRarityItem(item) then
+			local itemId = (type(uid) == "string" and uid) or item.Uid or item.Id
+			if itemId then
+				table.insert(targets, itemId)
+			end
+		end
+	end
+
+	return targets
+end
+
+function AutoSellLowManager:InvokeSell(uids)
+	if type(uids) ~= "table" or #uids == 0 then return false end
+	local remote = self:FindSellRemote()
+	if not remote then return false end
+
+	if remote:IsA("RemoteFunction") then
+		local ok = pcall(function()
+			remote:InvokeServer(uids)
+		end)
+		if not ok then
+			for _, id in ipairs(uids) do
+				pcall(function() remote:InvokeServer(id) end)
+				task.wait(0.05)
+			end
+		end
+		return true
+	elseif remote:IsA("RemoteEvent") then
+		local ok = pcall(function()
+			remote:FireServer(uids)
+		end)
+		if not ok then
+			for _, id in ipairs(uids) do
+				pcall(function() remote:FireServer(id) end)
+				task.wait(0.05)
+			end
+		end
+		return true
+	end
+
+	return false
+end
+
+function AutoSellLowManager:Process(force)
+	if not self:IsEnabled() then return end
+	if State.isStealingActive or isHoldingEgg() then return end
+
+	local now = os.clock()
+	if not force and (now - self.LastScanTime < 2.5) then
+		return
+	end
+	self.LastScanTime = now
+
+	local lowUids = self:CollectLowRarityUids()
+	if #lowUids > 0 then
+		self:InvokeSell(lowUids)
+	end
+end
+
+-- ==============================================================================
+-- [ 7. CHỐNG CANH (ANTI GUARD) TÍCH HỢP TRONG UI CHÍNH ]
+-- ==============================================================================
+local AntiGuardManager = {
+	Enabled = getgenv().config.antiGuard == true,
+	RouteSpeed = 0.005,
+	IsExecuting = false,
+	FastGrabBusy = false,
+	Started = false,
+	TeleportPoints = {
+		Vector3.new(500.62, 241.28, -366.64),
+		Vector3.new(504.45, 155.80, -366.35),
+		Vector3.new(508.30, 70.28, -366.03),
+		Vector3.new(513.86, 70.28, -366.25),
+		Vector3.new(519.43, 70.28, -366.47),
+		Vector3.new(524.32, 70.28, -366.59),
+		Vector3.new(529.22, 70.28, -366.71),
+		Vector3.new(538.01, 70.28, -365.55),
+		Vector3.new(546.80, 70.28, -364.40)
+	}
+}
+
+function AntiGuardManager:ApplyInstantHold(prompt)
+	if prompt and prompt:IsA("ProximityPrompt") then
+		pcall(function()
+			prompt.HoldDuration = 0
+		end)
+	end
+end
+
+function AntiGuardManager:RunEscapeRoute()
+	if self.IsExecuting then return end
+	local _, root = getAliveRig()
+	if not root then return end
+
+	self.IsExecuting = true
+	for _, pos in ipairs(self.TeleportPoints) do
+		local _, curRoot = getAliveRig()
+		if not curRoot then break end
+		curRoot.CFrame = CFrame.new(pos)
+		task.wait(self.RouteSpeed)
+	end
+	self.IsExecuting = false
+end
+
+function AntiGuardManager:Start()
+	if self.Started then return end
+	self.Started = true
+
+	local promptService = Services.ProximityPromptService
+	if not promptService then return end
+
+	for _, desc in ipairs(Services.Workspace:GetDescendants()) do
+		if desc:IsA("ProximityPrompt") then
+			self:ApplyInstantHold(desc)
+		end
+	end
+
+	Services.Workspace.DescendantAdded:Connect(function(desc)
+		if desc:IsA("ProximityPrompt") then
+			task.defer(self.ApplyInstantHold, self, desc)
+		end
+	end)
+
+	promptService.PromptTriggered:Connect(function(prompt, player)
+		if player ~= LocalPlayer then return end
+		if self.Enabled and not self.IsExecuting then
+			task.spawn(function()
+				self:RunEscapeRoute()
+			end)
+		end
+	end)
+
+	promptService.PromptButtonHoldBegan:Connect(function(prompt, player)
+		if player and player ~= LocalPlayer then return end
+		if self.FastGrabBusy or not prompt or not prompt.Enabled then return end
+		self.FastGrabBusy = true
+
+		self:ApplyInstantHold(prompt)
+		UniversalCompat.FireProximityPrompt(prompt)
+
+		task.delay(0.05, function()
+			self.FastGrabBusy = false
+		end)
+	end)
+end
+AntiGuardManager:Start()
+
+-- ==============================================================================
+-- [ LUỒNG CƯỚP TRỨNG & CĂN CỨ ]
+-- ==============================================================================
+local BaseDropPosition = Vector3.new(528.7, 70.8, -364.1)
+
+local function stealSpecificEgg(eggInfo)
+	if not eggInfo or not eggInfo.Position then return false end
+	if State.isStealingActive then return false end
+
+	State.isStealingActive = true
+	State.currentStealSession = State.currentStealSession + 1
+	local mySession = State.currentStealSession
+
+	local _, root, hum = getAliveRig()
+	if not root or not hum then
+		State.isStealingActive = false
+		return false
+	end
+
+	setCollisions(false)
+	pcall(function()
+		root.CFrame = CFrame.new(eggInfo.Position + Vector3.new(0, 2.5, 0))
+	end)
+
+	local grabbed = instantGrabAtPosition(eggInfo.Uid, eggInfo.Position, mySession)
+	if grabbed and (getgenv().config and getgenv().config.autoReturnBase ~= false) and mySession == State.currentStealSession then
+		local _, curRoot = getAliveRig()
+		if curRoot then
+			pcall(function()
+				curRoot.CFrame = CFrame.new(BaseDropPosition + Vector3.new(0, 2.5, 0))
+			end)
+		end
+	end
+
+	setCollisions(true)
+	if mySession == State.currentStealSession then
+		State.isStealingActive = false
+		State.forcedTargetUid = nil
+		task.delay(0.4, function()
+			AutoSellLowManager:Process(false)
+		end)
+	end
+
+	return grabbed
+end
+
+local function stealBestEggNow()
+	if State.isStealingActive then
+		abortStealRoutine()
+		return
+	end
+	local best = getBestEgg()
+	if best then
+		State.forcedTargetUid = best.Uid
+		task.spawn(function()
+			stealSpecificEgg(best)
+		end)
+	end
+end
+
+-- ==============================================================================
+-- [ GIAO DIỆN CHÍNH SYNTAXISLIB - 100% TIẾNG VIỆT & ĐẦY ĐỦ NÚT BẤM ]
+-- ==============================================================================
+local SyntaxisLib = loadstring(game:HttpGet("https://raw.githubusercontent.com/SyntaxHub-UI/SyntaxisLib/main/Source.lua"))()
+
+local Window = SyntaxisLib:CreateWindow({
+	Title = "Bite By Syntax | Cướp Trứng (Steal An Egg)",
+	SubTitle = "Bản Hoàn Chỉnh Tiếng Việt",
+	Size = UDim2.fromOffset(620, 440)
+})
+
+local FarmTab = Window:CreateTab("Trang Trại & Cướp Trứng", "rbxassetid://7733960981")
+local StealPanelTab = Window:CreateTab("Bảng Cướp Trứng", "rbxassetid://7734053495")
+local SettingsTab = Window:CreateTab("Cài Đặt", "rbxassetid://7734053426")
+
+-- 1. Nhóm Tự Động Cướp Trứng
+local stealCategory = FarmTab:CreateCategory("Tự Động Cướp Trứng", true, 1)
+
+stealCategory:CreateToggle(
+	"Tự Động Cướp Trứng",
+	"Tự động tìm, nhặt và mang trứng mục tiêu về căn cứ",
+	currentSettings.AutoSteal == true,
+	function(state)
+		currentSettings.AutoSteal = state
+		getgenv().config.autoSteal = state
+		saveStuff()
+		if not state then
+			abortStealRoutine()
+		end
+	end
+)
+
+stealCategory:CreateToggle(
+	"Cướp Trứng Tốc Độ Cao",
+	"Tăng tốc độ xử lý chu trình cướp trứng",
+	currentSettings.FastSteal == true,
+	function(state)
+		currentSettings.FastSteal = state
+		getgenv().config.fastSteal = state
+		saveStuff()
+	end
+)
+
+stealCategory:CreateToggle(
+	"Tự Về Căn Cứ Sau Khi Cướp",
+	"Tự động đưa trứng về khu căn cứ sau khi nhặt thành công",
+	currentSettings.AutoReturnBase ~= false,
+	function(state)
+		currentSettings.AutoReturnBase = state
+		getgenv().config.autoReturnBase = state
+		saveStuff()
+	end
+)
+
+stealCategory:CreateToggle(
+	"Nhặt / Cướp Trứng Tức Thì",
+	"Bỏ chờ giữ phím, kích hoạt nhặt ngay khi chạm hoặc trong tầm quét",
+	currentSettings.InstantGrab == true,
+	function(state)
+		currentSettings.InstantGrab = state
+		getgenv().config.instantGrab = state
+		saveStuff()
+	end
+)
+
+stealCategory:CreateSlider(
+	"Tầm Nhặt Tức Thì (Studs)",
+	"Bán kính tối đa hỗ trợ nhặt/cướp trứng tức thì",
+	10,
+	120,
+	currentSettings.InstantGrabRange or 35,
+	function(val)
+		currentSettings.InstantGrabRange = val
+		getgenv().config.instantGrabRange = val
+		saveStuff()
+	end
+)
+
+stealCategory:CreateButton(
+	"Cướp Trứng Tốt Nhất Ngay",
+	"Cướp ngay quả trứng giá trị/độ hiếm cao nhất hoặc hủy lượt hiện tại",
+	function()
+		stealBestEggNow()
+	end
+)
+
+stealCategory:CreateDropdown(
+	"Độ Hiếm Tối Thiểu",
+	"Chỉ nhắm tới trứng có độ hiếm từ mức đã chọn trở lên",
+	{ "All", "Rare", "Epic", "Legendary", "Mythic", "Cosmic", "Secret", "Eternal", "Divine" },
+	currentSettings.MinRarity or "All",
+	function(selected)
+		currentSettings.MinRarity = selected
+		getgenv().config.minRarity = selected
+		saveStuff()
+		EggESPManager:Update()
+	end
+)
+
+-- 2. Nhóm Máy Chạy Bộ & Nâng Cấp
+local treadmillCategory = FarmTab:CreateCategory("Máy Chạy Bộ & Nâng Cấp", false, 2)
+
+treadmillCategory:CreateToggle(
+	"Tự Động Chạy Bộ",
+	"Tự động sử dụng máy chạy bộ để tăng chỉ số",
+	currentSettings.AutoTreadmill == true,
+	function(state)
+		currentSettings.AutoTreadmill = state
+		getgenv().config.autoTreadmill = state
+		saveStuff()
+	end
+)
+
+treadmillCategory:CreateToggle(
+	"Tự Nâng Cấp Máy Chạy Bộ",
+	"Tự động nâng cấp máy chạy bộ khi đủ tài nguyên",
+	currentSettings.AutoUpgradeTreadmill == true,
+	function(state)
+		currentSettings.AutoUpgradeTreadmill = state
+		getgenv().config.autoUpgradeTreadmill = state
+		saveStuff()
+	end
+)
+
+treadmillCategory:CreateToggle(
+	"Tự Nâng Cấp Căn Cứ",
+	"Tự động nâng cấp căn cứ khi đủ tài nguyên",
+	currentSettings.AutoUpgradeBase == true,
+	function(state)
+		currentSettings.AutoUpgradeBase = state
+		getgenv().config.autoUpgradeBase = state
+		saveStuff()
+	end
+)
+
+treadmillCategory:CreateSlider(
+	"Hệ Số Tốc Độ",
+	"Điều chỉnh mức hệ số tốc độ di chuyển/farm",
+	10,
+	150,
+	currentSettings.SpeedMultiplier or 32,
+	function(val)
+		currentSettings.SpeedMultiplier = val
+		getgenv().config.speedMultiplier = val
+		saveStuff()
+	end
+)
+
+-- 3. Nhóm Sự Kiện (UFO & Bloom)
+local eventCategory = FarmTab:CreateCategory("Sự Kiện UFO & Bloom", false, 3)
+
+eventCategory:CreateToggle(
+	"Tự Làm Sự Kiện UFO",
+	"Tự động tham gia mục tiêu sự kiện UFO",
+	currentSettings.AutoUFO == true,
+	function(state)
+		currentSettings.AutoUFO = state
+		getgenv().config.autoUFO = state
+		saveStuff()
+	end
+)
+
+eventCategory:CreateToggle(
+	"Tự Bắt Bướm",
+	"Tự động đuổi bắt bướm trong sự kiện",
+	currentSettings.AutoCatchButterflies == true,
+	function(state)
+		currentSettings.AutoCatchButterflies = state
+		getgenv().config.autoCatchButterflies = state
+		saveStuff()
+	end
+)
+
+eventCategory:CreateToggle(
+	"Tự Làm Nhiệm Vụ Wisp",
+	"Tự động thực hiện các nhiệm vụ Wisp",
+	currentSettings.AutoWispQuests == true,
+	function(state)
+		currentSettings.AutoWispQuests = state
+		getgenv().config.autoWispQuests = state
+		saveStuff()
+	end
+)
+
+-- 4. Nhóm Di Chuyển, ESP & Bảo Vệ (Tất cả đều có nút bấm / công tắc)
+local movementCategory = FarmTab:CreateCategory("Di Chuyển, ESP & Bảo Vệ", false, 4)
+
+movementCategory:CreateToggle(
+	"Nhảy Vô Hạn",
+	"Nhảy liên tục trên không trung mà không cần chạm đất",
+	currentSettings.InfiniteJump == true,
+	function(state)
+		getgenv().config.infiniteJump = state
+		currentSettings.InfiniteJump = state
+		saveStuff()
+	end
+)
+
+movementCategory:CreateToggle(
+	"ESP Trứng Xuyên Tường",
+	"Hiển thị khung viền, tên, độ hiếm và khoảng cách trứng qua tường",
+	currentSettings.EggESP == true,
+	function(state)
+		getgenv().config.eggESP = state
+		currentSettings.EggESP = state
+		saveStuff()
+		if not state then
+			EggESPManager:ClearAll()
+		else
+			EggESPManager:Update()
+		end
+	end
+)
+
+movementCategory:CreateToggle(
+	"Lọc ESP Theo Độ Hiếm Tối Thiểu",
+	"Chỉ hiển thị ESP cho trứng đạt bậc Độ Hiếm Tối Thiểu trở lên",
+	currentSettings.ESPMinRarity == true,
+	function(state)
+		getgenv().config.espMinRarity = state
+		currentSettings.ESPMinRarity = state
+		saveStuff()
+		EggESPManager:Update()
+	end
+)
+
+movementCategory:CreateToggle(
+	"Chống Ngã & Bảo Vệ Vác Trứng",
+	"Ngăn ngã ragdoll và hạn chế văng/rơi trứng khi đang mang trên lưng",
+	currentSettings.AntiRagdollCarry == true,
+	function(state)
+		getgenv().config.antiRagdollCarry = state
+		currentSettings.AntiRagdollCarry = state
+		saveStuff()
+		if state and LocalPlayer.Character then
+			CarryProtectionManager:BindCharacter(LocalPlayer.Character)
+			CarryProtectionManager:EnforceCharacterStability(LocalPlayer.Character)
+		elseif not state then
+			setCollisions(true)
+		end
+	end
+)
+
+movementCategory:CreateToggle(
+	"Tự Động Chống Canh (Anti Guard)",
+	"Bỏ chờ giữ phím và tự chạy chuỗi tọa độ thoát sau khi kích hoạt tương tác",
+	currentSettings.AntiGuard == true,
+	function(state)
+		AntiGuardManager.Enabled = state
+		getgenv().config.antiGuard = state
+		currentSettings.AntiGuard = state
+		saveStuff()
+	end
+)
+
+movementCategory:CreateButton(
+	"Chạy Thoát Anti Guard Ngay",
+	"Bấm để thực thi ngay chuỗi tọa độ thoát Anti Guard",
+	function()
+		task.spawn(function()
+			AntiGuardManager:RunEscapeRoute()
+		end)
+	end
+)
+
+movementCategory:CreateToggle(
+	"Chống Treo Máy (Anti-AFK)",
+	"Giữ kết nối và chống bị kick khi đứng yên treo máy",
+	currentSettings.AntiAFK ~= false,
+	function(state)
+		getgenv().config.antiAFK = state
+		currentSettings.AntiAFK = state
+		saveStuff()
+		if state then
+			AntiAFKManager:Pulse()
+		end
+	end
+)
+
+movementCategory:CreateToggle(
+	"Tự Động Đổi Server",
+	"Tự chuyển máy chủ khi không còn trứng mục tiêu phù hợp",
+	currentSettings.AutoServerHop == true,
+	function(state)
+		getgenv().config.autoServerHop = state
+		currentSettings.AutoServerHop = state
+		saveStuff()
+		ServerHopManager.NoEggStreak = 0
+		if state then
+			ServerHopManager:CheckAutoHop()
+		end
+	end
+)
+
+movementCategory:CreateButton(
+	"Đổi Server Ngay",
+	"Bấm để chuyển sang một máy chủ khác ngay lập tức",
+	function()
+		ServerHopManager:Hop(true)
+	end
+)
+
+-- 5. Nhóm Túi Đồ & Tự Bán Đồ Bậc Thấp
+local inventoryCategory = FarmTab:CreateCategory("Túi Đồ & Tự Bán", false, 5)
+
+inventoryCategory:CreateToggle(
+	"Tự Bán Trứng / Pet Bậc Thấp",
+	"Tự động bán đồ bậc thấp khi rảnh để tránh đầy túi đồ",
+	currentSettings.AutoSellLowRarity == true,
+	function(state)
+		getgenv().config.autoSellLowRarity = state
+		currentSettings.AutoSellLowRarity = state
+		saveStuff()
+		if state then
+			AutoSellLowManager:Process(true)
+		end
+	end
+)
+
+inventoryCategory:CreateDropdown(
+	"Bậc Cao Nhất Tự Bán",
+	"Chọn độ hiếm cao nhất sẽ bị tự động bán",
+	{ "Common", "Uncommon", "Rare" },
+	currentSettings.AutoSellMaxRarity or "Rare",
+	function(selected)
+		getgenv().config.autoSellMaxRarity = selected
+		currentSettings.AutoSellMaxRarity = selected
+		saveStuff()
+	end
+)
+
+inventoryCategory:CreateButton(
+	"Bán Đồ Bậc Thấp Ngay",
+	"Bấm để quét và bán ngay các vật phẩm bậc thấp hiện có",
+	function()
+		AutoSellLowManager:Process(true)
+	end
+)
+
+-- 6. Tab Bảng Cướp Trứng (Steal Panel)
+local panelCategory = StealPanelTab:CreateCategory("Điều Khiển Nhanh & Danh Sách Trứng", true, 1)
+
+panelCategory:CreateToggle(
+	"Hỗ Trợ Bạn Bè (Helper)",
+	"Bật/tắt chế độ hỗ trợ trong khi cướp trứng",
+	currentSettings.HelperEnabled == true,
+	function(state)
+		currentSettings.HelperEnabled = state
+		getgenv().config.helperEnabled = state
+		saveStuff()
+	end
+)
+
+panelCategory:CreateButton(
+	"Cướp Trứng Tốt Nhất / Hủy Mục Tiêu",
+	"Bấm để cướp ngay trứng tốt nhất hoặc hủy lượt cướp đang chạy",
+	function()
+		stealBestEggNow()
+	end
+)
+
+panelCategory:CreateButton(
+	"Dừng Mọi Lượt Cướp Đang Chạy",
+	"Hủy phiên cướp hiện tại và mở lại va chạm nhân vật",
+	function()
+		abortStealRoutine()
+		setCollisions(true)
+	end
+)
+
+-- 7. Tab Cài Đặt
+local configCategory = SettingsTab:CreateCategory("Lưu Trữ Cấu Hình", true, 1)
+
+configCategory:CreateButton(
+	"Lưu Cấu Hình Ngay",
+	"Ghi toàn bộ thiết lập hiện tại ra file cấu hình",
+	function()
+		saveStuff()
+	end
+)
+
+configCategory:CreateButton(
+	"Khôi Phục Mặc Định",
+	"Đặt lại toàn bộ cấu hình về giá trị ban đầu",
+	function()
+		currentSettings = deepCopy(defaultSettings)
+		saveStuff()
+		EggESPManager:ClearAll()
+		AntiGuardManager.Enabled = false
+	end
+)
+
+-- ==============================================================================
+-- [ ĐĂNG KÝ TÁC VỤ NỀN & KHỞI CHẠY ]
+-- ==============================================================================
+WorkerScheduler:Register("EggESP", 0.4, function()
+	EggESPManager:Update()
+end)
+
+WorkerScheduler:Register("AutoServerHop", 0.25, function()
+	ServerHopManager:CheckAutoHop()
+end)
+
+WorkerScheduler:Register("AutoSellLowRarity", 1.5, function()
+	AutoSellLowManager:Process(false)
+end)
+
+WorkerScheduler:Register("AutoStealLoop", 0.35, function()
+	if not (getgenv().config and getgenv().config.autoSteal == true) then return end
+	if State.isStealingActive or isHoldingEgg() or isMapClosed() then return end
+	local best = getBestEgg()
+	if best then
+		stealSpecificEgg(best)
+	end
+end)
+
+WorkerScheduler:Start()
