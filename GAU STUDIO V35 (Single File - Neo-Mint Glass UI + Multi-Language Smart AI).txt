@@ -1,0 +1,2163 @@
+--[[ ============================================================================
+     GAU STUDIO V35 - FILE ĐƠN GỘP HOÀN CHỈNH (KHÔNG CẦN TẢI FILE 2 RIÊNG)
+     - Gộp trọn vẹn:
+       1. Giao diện Neo-Mint Glass gọn nhẹ cho Delta Mobile:
+          + Nền kính tối (#0B1015), viền bạc hà (#34D399),
+            kích thước nhỏ gọn (456x304 ngang / 310x426 dọc), chuyển Ngang/Dọc.
+       2. Bộ não Multi-Language Hybrid Smart AI tích hợp sẵn bên trong:
+          + Tự động nhận diện & phản hồi đa ngôn ngữ (Tiếng Việt, English,
+            日本語, 한국어, 中文, Español, Français, Русский...) + lệnh đổi
+            ngôn ngữ chủ động ("speak english", "trả lời bằng tiếng anh",...).
+          + Nhớ tên, ngôn ngữ ưu tiên, ghi chú cá nhân vào
+            `AI GAU MODS STUDIO/ai_memory.txt` + nhớ 6 lượt hội thoại.
+          + Ưu tiên gọi AI online miễn phí (không cần API Key) nếu Delta mở mạng,
+            tự dự phòng offline sinh FULL 100% script Luau & tự vá lỗi
+            cú pháp qua `loadstring()`.
+============================================================================ ]]
+
+local DEFAULT_DISCORD_LINK = "https://discord.gg/link_cua_ban"
+local DEFAULT_SCRIPT_LINK  = "https://raw.githubusercontent.com/user/repo/main.lua"
+local ENABLE_ONLINE_HYBRID = true
+
+local CUSTOM_LINK_MAP = {
+	-- ["https://discord.gg/link_cu"] = "https://discord.gg/link_cua_ban",
+}
+
+local CoreGui = game:GetService("CoreGui")
+local Players = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
+local UserInputService = game:GetService("UserInputService")
+local ContentProvider = game:GetService("ContentProvider")
+local TweenService = game:GetService("TweenService")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+
+local STUDIO_GUI_NAME = "GauStudioV35_NeoMintGui"
+local DEFAULT_PREVIEW_ID = "rbxassetid://84033903679356"
+local AI_SAVE_FOLDER = "AI GAU MODS STUDIO"
+local MEMORY_FILE = AI_SAVE_FOLDER .. "/ai_memory.txt"
+
+-- ============================================================================
+-- 1. TIỆN ÍCH HỆ THỐNG FILE, CHUỖI, LINK & QUÉT ẢNH
+-- ============================================================================
+local function copyToClipboard(txt)
+	local clipFn = setclipboard or toclipboard
+	if type(clipFn) == "function" then
+		return pcall(clipFn, tostring(txt or ""))
+	end
+	return false
+end
+
+local function ensureFolder(folderName)
+	if type(makefolder) ~= "function" then return end
+	pcall(function()
+		if type(isfolder) == "function" then
+			if not isfolder(folderName) then
+				makefolder(folderName)
+			end
+		else
+			makefolder(folderName)
+		end
+	end)
+end
+
+local function sanitizeFileName(rawFileName, fallbackPrefix)
+	local clean = tostring(rawFileName or ""):match("^%s*(.-)%s*$"):gsub('[\\/:*?"<>|]', "_")
+	if clean == "" then
+		clean = (fallbackPrefix or "gau_mod_") .. tostring(os.time())
+	end
+	if not clean:lower():match("%.txt$") then
+		clean = clean .. ".txt"
+	end
+	return clean
+end
+
+local function writeTextFile(folderName, rawFileName, contentStr)
+	local writer = writefile or (syn and syn.write_file) or filewrite
+	if type(writer) ~= "function" then
+		return false, "Executor thiếu writefile."
+	end
+	local clean = sanitizeFileName(rawFileName, "gau_mod_")
+	if folderName and folderName ~= "" then
+		ensureFolder(folderName)
+	end
+	local fullPath = (folderName and folderName ~= "") and (folderName .. "/" .. clean) or clean
+	local ok, err = pcall(function()
+		writer(fullPath, tostring(contentStr or ""))
+	end)
+	if ok then
+		return true, "Đã lưu: " .. fullPath
+	end
+	return false, "Lỗi ghi file: " .. tostring(err)
+end
+
+local function saveToAiGauModsStudio(rawFileName, contentStr)
+	return writeTextFile(AI_SAVE_FOLDER, rawFileName, contentStr)
+end
+
+local function plainReplaceAll(sourceStr, targetStr, replStr)
+	local s = tostring(sourceStr or "")
+	local target = tostring(targetStr or "")
+	local repl = tostring(replStr or "")
+	if target == "" or target == repl then
+		return s, 0
+	end
+	local out = {}
+	local init = 1
+	local count = 0
+	while true do
+		local i, j = s:find(target, init, true)
+		if not i then
+			table.insert(out, s:sub(init))
+			break
+		end
+		table.insert(out, s:sub(init, i - 1))
+		table.insert(out, repl)
+		count += 1
+		init = j + 1
+	end
+	return table.concat(out), count
+end
+
+local function extractUrls(str)
+	local urls = {}
+	local seen = {}
+	for u in tostring(str or ""):gmatch("https?://[%w%-%._~:/?#%[%]@!$&'%()*+,;=]+") do
+		local cleanUrl = u:gsub("[\"')%],;]+$", "")
+		if cleanUrl ~= "" and not seen[cleanUrl] then
+			seen[cleanUrl] = true
+			table.insert(urls, cleanUrl)
+		end
+	end
+	return urls
+end
+
+local function classifyLink(url, contextText, inst)
+	local lowerUrl = tostring(url or ""):lower()
+	local lowerCtx = tostring(contextText or ""):lower()
+
+	if lowerUrl:find("discord.gg", 1, true) or lowerUrl:find("discord.com", 1, true) or lowerCtx:find("discord", 1, true) then
+		return "DISCORD_LINK"
+	end
+	if lowerCtx:find("httpget", 1, true)
+		or lowerCtx:find("loadstring", 1, true)
+		or lowerCtx:find("getasync", 1, true)
+		or lowerCtx:find("request", 1, true)
+		or lowerUrl:find("%.lua")
+		or lowerUrl:find("raw.githubusercontent", 1, true)
+		or lowerUrl:find("pastebin", 1, true) then
+		return "LOAD_SCRIPT_LINK"
+	end
+	if inst and (inst:IsA("TextButton") or inst:IsA("ImageButton")) then
+		return "BUTTON_LINK"
+	end
+	return "TEXT_LINK"
+end
+
+local function isOwnGui(inst)
+	local cur = inst
+	while cur do
+		if cur.Name == STUDIO_GUI_NAME then
+			return true
+		end
+		cur = cur.Parent
+	end
+	return false
+end
+
+local function normalizeAssetUri(raw)
+	local s = tostring(raw or ""):match("^%s*(.-)%s*$")
+	if s == "" then return nil, nil end
+	if s:match("^rbxassetid://") or s:match("^rbxasset://") or s:match("^https?://") then
+		local digits = s:match("(%d%d%d%d%d+)")
+		return s, digits or s
+	end
+	local digits = s:match("(%d%d%d%d%d+)")
+	if digits then
+		return "rbxassetid://" .. digits, digits
+	end
+	return s, s
+end
+
+local function scanTextAndLinks(sourceScriptText)
+	local entries = {}
+	local seen = {}
+	local idx = 0
+
+	local function pushEntry(kind, loc, oldVal)
+		local oldStr = tostring(oldVal or "")
+		if oldStr == "" then return end
+		local key = kind .. "|" .. oldStr .. "|" .. tostring(loc)
+		if seen[key] then return end
+		seen[key] = true
+		idx += 1
+		table.insert(entries, {
+			id = string.format("E%04d", idx),
+			kind = kind,
+			loc = tostring(loc),
+			oldVal = oldStr,
+			newVal = CUSTOM_LINK_MAP[oldStr] or oldStr,
+		})
+	end
+
+	local roots = {}
+	if gethui then pcall(function() table.insert(roots, gethui()) end) end
+	table.insert(roots, CoreGui)
+	if not PlayerGui and LocalPlayer then
+		PlayerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	end
+	if PlayerGui then table.insert(roots, PlayerGui) end
+
+	for _, root in ipairs(roots) do
+		pcall(function()
+			for _, inst in ipairs(root:GetDescendants()) do
+				if not isOwnGui(inst) then
+					if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then
+						local txt = tostring(inst.Text or "")
+						if txt:match("%S") and #txt <= 400 then
+							local urls = extractUrls(txt)
+							if #urls > 0 then
+								for _, u in ipairs(urls) do
+									pushEntry(classifyLink(u, txt, inst), inst:GetFullName(), u)
+								end
+							else
+								pushEntry("UI_TEXT", inst:GetFullName(), txt)
+							end
+						end
+					elseif inst:IsA("StringValue") then
+						local val = tostring(inst.Value or "")
+						for _, u in ipairs(extractUrls(val)) do
+							pushEntry(classifyLink(u, val, inst), inst:GetFullName(), u)
+						end
+					end
+				end
+			end
+		end)
+	end
+
+	if type(sourceScriptText) == "string" and sourceScriptText ~= "" then
+		local lineNo = 0
+		for line in (sourceScriptText .. "\n"):gmatch("(.-)\n") do
+			lineNo += 1
+			for _, u in ipairs(extractUrls(line)) do
+				pushEntry(classifyLink(u, line, nil), "Script Line #" .. tostring(lineNo), u)
+			end
+		end
+	end
+
+	return entries
+end
+
+local function buildExportScript(entries, sourceCode)
+	local lines = {
+		"--[[ GAU STUDIO V35 EXPORT (VĂN BẢN + LINK DISCORD + LINK LOAD SCRIPT) ]]",
+		"local TARGET_REPLACEMENTS = {",
+	}
+	for _, item in ipairs(entries or {}) do
+		local escOld = tostring(item.oldVal or ""):gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\n", "\\n")
+		local escNew = tostring(item.newVal or ""):gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\n", "\\n")
+		local escLoc = tostring(item.loc or ""):gsub("\n", " ")
+		local tag = tostring(item.kind or "ITEM") .. " | " .. tostring(item.id or "")
+		table.insert(lines, string.format('\t["%s"] = "%s", -- [%s | %s]', escOld, escNew, tag, escLoc))
+	end
+	table.insert(lines, "}")
+	if sourceCode and tostring(sourceCode):match("%S") then
+		table.insert(lines, "")
+		table.insert(lines, "--[[ CODE LÀM VIỆC HIỆN TẠI")
+		table.insert(lines, tostring(sourceCode))
+		table.insert(lines, "]]")
+	end
+	return table.concat(lines, "\n")
+end
+
+local function scanImageAssets(codeText)
+	local list = {}
+	local seen = {}
+
+	local function pushItem(rawUri, locStr, snippetStr)
+		local uri, shortId = normalizeAssetUri(rawUri)
+		if not uri then return end
+		local key = uri .. "|" .. tostring(locStr) .. "|" .. tostring(snippetStr)
+		if seen[key] then return end
+		seen[key] = true
+		table.insert(list, {
+			id = shortId or uri,
+			asset = uri,
+			loc = tostring(locStr),
+			codeLine = tostring(snippetStr),
+		})
+	end
+
+	local roots = {}
+	if gethui then pcall(function() table.insert(roots, gethui()) end) end
+	table.insert(roots, CoreGui)
+	if not PlayerGui and LocalPlayer then
+		PlayerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	end
+	if PlayerGui then table.insert(roots, PlayerGui) end
+
+	for _, root in ipairs(roots) do
+		pcall(function()
+			for _, inst in ipairs(root:GetDescendants()) do
+				if not isOwnGui(inst) then
+					if inst:IsA("ImageLabel") or inst:IsA("ImageButton") then
+						if tostring(inst.Image or "") ~= "" then
+							local uri = normalizeAssetUri(inst.Image)
+							if uri then
+								pushItem(uri, inst:GetFullName(), string.format('%s.Image = "%s"', inst.Name, uri))
+							end
+						end
+					elseif inst:IsA("Decal") or inst:IsA("Texture") then
+						if tostring(inst.Texture or "") ~= "" then
+							local uri = normalizeAssetUri(inst.Texture)
+							if uri then
+								pushItem(uri, inst:GetFullName(), string.format('%s.Texture = "%s"', inst.Name, uri))
+							end
+						end
+					end
+				end
+			end
+		end)
+	end
+
+	for rawId in tostring(codeText or ""):gmatch("rbxassetid://(%d+)") do
+		local uri = "rbxassetid://" .. rawId
+		pushItem(uri, "Code Editor", string.format('Image = "%s"', uri))
+	end
+
+	return list
+end
+
+-- ============================================================================
+-- 2. BỘ NÃO AI ĐA NGÔN NGỮ TÍCH HỢP SẴN (KHÔNG CẦN FILE 2)
+-- ============================================================================
+local Memory = {
+	userName = nil,
+	preferredLang = nil,
+	notes = {},
+	lastScript = nil,
+	lastTopic = nil,
+	recentTurns = {},
+}
+
+local function saveMemory()
+	pcall(function()
+		if type(writefile) ~= "function" then return end
+		ensureFolder(AI_SAVE_FOLDER)
+		local lines = {
+			"USER_NAME=" .. tostring(Memory.userName or ""),
+			"PREF_LANG=" .. tostring(Memory.preferredLang or ""),
+		}
+		for _, note in ipairs(Memory.notes) do
+			table.insert(lines, "NOTE=" .. tostring(note):gsub("[\r\n]+", " "))
+		end
+		writefile(MEMORY_FILE, table.concat(lines, "\n"))
+	end)
+end
+
+local function loadMemory()
+	pcall(function()
+		if type(readfile) ~= "function" then return end
+		if type(isfile) == "function" and not isfile(MEMORY_FILE) then return end
+		local raw = tostring(readfile(MEMORY_FILE) or "")
+		Memory.notes = {}
+		for line in (raw .. "\n"):gmatch("(.-)\n") do
+			local u = line:match("^USER_NAME=(.+)$")
+			if u and u ~= "" then Memory.userName = u end
+			local l = line:match("^PREF_LANG=(.+)$")
+			if l and l ~= "" then Memory.preferredLang = l end
+			local n = line:match("^NOTE=(.+)$")
+			if n and n ~= "" then table.insert(Memory.notes, n) end
+		end
+	end)
+end
+
+loadMemory()
+
+local function pushTurn(role, text)
+	table.insert(Memory.recentTurns, { role = role, text = tostring(text or ""):sub(1, 500) })
+	while #Memory.recentTurns > 6 do
+		table.remove(Memory.recentTurns, 1)
+	end
+end
+
+local function trim(s)
+	return tostring(s or ""):match("^%s*(.-)%s*$")
+end
+
+local function stripVN(str)
+	local s = tostring(str or ""):lower()
+	local map = {
+		["à"]="a",["á"]="a",["ạ"]="a",["ả"]="a",["ã"]="a",
+		["â"]="a",["ầ"]="a",["ấ"]="a",["ậ"]="a",["ẩ"]="a",["ẫ"]="a",
+		["ă"]="a",["ằ"]="a",["ắ"]="a",["ặ"]="a",["ẳ"]="a",["ẵ"]="a",
+		["è"]="e",["é"]="e",["ẹ"]="e",["ẻ"]="e",["ẽ"]="e",
+		["ê"]="e",["ề"]="e",["ế"]="e",["ệ"]="e",["ể"]="e",["ễ"]="e",
+		["ì"]="i",["í"]="i",["ị"]="i",["ỉ"]="i",["ĩ"]="i",
+		["ò"]="o",["ó"]="o",["ọ"]="o",["ỏ"]="o",["õ"]="o",
+		["ô"]="o",["ồ"]="o",["ố"]="o",["ộ"]="o",["ổ"]="o",["ỗ"]="o",
+		["ơ"]="o",["ờ"]="o",["ớ"]="o",["ợ"]="o",["ở"]="o",["ỡ"]="o",
+		["ù"]="u",["ú"]="u",["ụ"]="u",["ủ"]="u",["ũ"]="u",
+		["ư"]="u",["ừ"]="u",["ứ"]="u",["ự"]="u",["ử"]="u",["ữ"]="u",
+		["ỳ"]="y",["ý"]="y",["ỵ"]="y",["ỷ"]="y",["ỹ"]="y",
+		["đ"]="d",
+	}
+	return (s:gsub("[%z\1-\127\194-\244][\128-\191]*", function(c)
+		return map[c] or c
+	end))
+end
+
+local LANG_NAMES = {
+	vi = "Tiếng Việt",
+	en = "English",
+	ja = "日本語 (Japanese)",
+	ko = "한국어 (Korean)",
+	zh = "中文 (Chinese)",
+	es = "Español (Spanish)",
+	fr = "Français (French)",
+	ru = "Русский (Russian)",
+}
+
+local function detectLanguage(rawText)
+	local txt = tostring(rawText or "")
+	local low = txt:lower()
+	local noAccent = stripVN(txt)
+
+	local hasVnDiacritic = txt:find("[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđÀÁẠẢÃÂẦẤẬẨẪĂẰẮẶẲẴÈÉẸẺẼÊỀẾỆỂỄÌÍỊỈĨÒÓỌỎÕÔỒỐỘỔỖƠỜỚỢỞỠÙÚỤỦŨƯỪỨỰỬỮỲÝỴỶỸĐ]")
+	if hasVnDiacritic then
+		return "vi"
+	end
+
+	for _, code in utf8.codes(txt) do
+		if (code >= 0x3040 and code <= 0x30FF) then
+			return "ja"
+		elseif (code >= 0xAC00 and code <= 0xD7AF) then
+			return "ko"
+		elseif (code >= 0x4E00 and code <= 0x9FFF) then
+			return "zh"
+		elseif (code >= 0x0400 and code <= 0x04FF) then
+			return "ru"
+		end
+	end
+
+	local enHits = 0
+	for _, w in ipairs({
+		"hello", "hi", "hey", "what", "who", "how", "why", "where", "when",
+		"my", "name", "is", "are", "you", "can", "please", "make", "create",
+		"script", "code", "fix", "error", "bug", "change", "color", "remember",
+		"forget", "speak", "english", "language", "help", "thanks", "thank",
+	}) do
+		if (" " .. low:gsub("[^%a]", " ") .. " "):find(" " .. w .. " ", 1, true) then
+			enHits += 1
+		end
+	end
+
+	local vnHits = 0
+	for _, w in ipairs({
+		"xin chao", "chao", "toi", "minh", "ban", "ten", "la", "gi", "tao",
+		"sua", "loi", "nho", "quen", "mau", "tim", "xanh", "giup", "cam on",
+		"tieng anh", "tieng viet", "duoc", "khong", "nha", "nhe", "voi",
+	}) do
+		if (" " .. noAccent .. " "):find(" " .. w .. " ", 1, true) then
+			vnHits += 1
+		end
+	end
+
+	if enHits > vnHits and enHits >= 1 then
+		return "en"
+	end
+	if vnHits > 0 then
+		return "vi"
+	end
+	if Memory.preferredLang then
+		return Memory.preferredLang
+	end
+	return "vi"
+end
+
+local function callName(lang)
+	if Memory.userName and Memory.userName ~= "" then
+		return Memory.userName
+	end
+	return (lang == "en") and "friend" or "bạn"
+end
+
+local function getHttpReq()
+	if type(request) == "function" then return request end
+	if type(http_request) == "function" then return http_request end
+	if syn and type(syn.request) == "function" then return syn.request end
+	if http and type(http.request) == "function" then return http.request end
+	return nil
+end
+
+local function tryOnlineSmartLLM(userPrompt, activeLang)
+	if not ENABLE_ONLINE_HYBRID then return nil end
+	local reqFn = getHttpReq()
+	local targetLangLabel = LANG_NAMES[activeLang] or "the same language as the user"
+
+	local sysContext = {
+		"You are GAU AI — a smart, friendly, witty Roblox Luau assistant running inside Delta mobile.",
+		"CRITICAL LANGUAGE RULE: Respond in " .. targetLangLabel .. " (matching the user's language) with natural, expressive emojis.",
+		"If the user asks for a script, write a 100% COMPLETE, runnable Luau script with zero placeholders or omitted logic.",
+		"If the user reports an error or asks to modify code, fix/update the previous script directly and explain briefly.",
+	}
+	if Memory.userName then
+		table.insert(sysContext, "The user's name is: " .. Memory.userName .. ".")
+	else
+		table.insert(sysContext, "You do not know the user's name yet; if they ask what their name is, reply naturally in " .. targetLangLabel .. " that you don't know yet and ask them to tell you.")
+	end
+	if #Memory.notes > 0 then
+		table.insert(sysContext, "Saved user notes: " .. table.concat(Memory.notes, "; "))
+	end
+	if Memory.lastScript then
+		table.insert(sysContext, "Most recent Luau script being worked on:\n" .. Memory.lastScript:sub(1, 2200))
+	end
+
+	local messages = {
+		{ role = "system", content = table.concat(sysContext, "\n") },
+	}
+	for _, t in ipairs(Memory.recentTurns) do
+		table.insert(messages, { role = t.role, content = t.text })
+	end
+	table.insert(messages, { role = "user", content = userPrompt })
+
+	if reqFn then
+		local okPost, res = pcall(function()
+			return reqFn({
+				Url = "https://text.pollinations.ai/openai",
+				Method = "POST",
+				Headers = { ["Content-Type"] = "application/json" },
+				Body = HttpService:JSONEncode({
+					model = "openai",
+					messages = messages,
+					temperature = 0.65,
+				}),
+			})
+		end)
+		if okPost and type(res) == "table" and tonumber(res.StatusCode) == 200 and type(res.Body) == "string" then
+			local okDec, data = pcall(function() return HttpService:JSONDecode(res.Body) end)
+			local content = okDec and type(data) == "table"
+				and data.choices and data.choices[1]
+				and data.choices[1].message and data.choices[1].message.content
+			if type(content) == "string" and content:match("%S") then
+				return trim(content)
+			end
+		end
+	end
+
+	local okGet, body = pcall(function()
+		local fullPrompt = table.concat(sysContext, "\n") .. "\nUser: " .. userPrompt
+		local url = "https://text.pollinations.ai/" .. HttpService:UrlEncode(fullPrompt:sub(1, 1400))
+		return game:HttpGet(url)
+	end)
+	if okGet and type(body) == "string" and body:match("%S") and not body:lower():find("<html", 1, true) then
+		return trim(body)
+	end
+
+	return nil
+end
+
+local function extractNum(lowText, keys, def)
+	for _, kw in ipairs(keys) do
+		local n = lowText:match(kw .. "%s*[=:]?%s*(%d+)") or lowText:match("(%d+)%s*" .. kw)
+		if n then return tonumber(n) end
+	end
+	local any = lowText:match("(%d+)")
+	return any and tonumber(any) or def
+end
+
+local MODULES = {
+	{
+		id = "speed",
+		keys = { "speed", "walkspeed", "toc do", "chay nhanh", "fast", "run" },
+		name = "WalkSpeed",
+		build = function(low, hub)
+			local v = extractNum(low, { "speed", "toc do" }, 90)
+			return string.format([[
+-- WalkSpeed (%d)
+State.SpeedOn = %s
+State.SpeedVal = %d
+RunService.Heartbeat:Connect(function()
+	local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+	if hum then hum.WalkSpeed = State.SpeedOn and State.SpeedVal or 16 end
+end)]], v, hub and "false" or "true", v),
+			hub and string.format([[AddToggle("WalkSpeed (%d)", false, function(v) State.SpeedOn = v end)]], v) or nil
+		end,
+	},
+	{
+		id = "jump",
+		keys = { "jump", "jumppower", "nhay cao", "bat cao", "high jump" },
+		name = "JumpPower",
+		build = function(low, hub)
+			local v = extractNum(low, { "jump", "nhay" }, 125)
+			return string.format([[
+-- JumpPower (%d)
+State.JumpOn = %s
+State.JumpVal = %d
+RunService.Heartbeat:Connect(function()
+	local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+	if hum then
+		hum.UseJumpPower = true
+		hum.JumpPower = State.JumpOn and State.JumpVal or 50
+	end
+end)]], v, hub and "false" or "true", v),
+			hub and string.format([[AddToggle("JumpPower (%d)", false, function(v) State.JumpOn = v end)]], v) or nil
+		end,
+	},
+	{
+		id = "fly",
+		keys = { "fly", "bay", "flight" },
+		name = "Fly Mobile",
+		build = function(low, hub)
+			local v = extractNum(low, { "fly", "bay" }, 60)
+			return string.format([[
+-- Fly Mobile (%d)
+State.FlyOn = %s
+State.FlySpd = %d
+local bv, bg
+RunService.RenderStepped:Connect(function()
+	local char = LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not State.FlyOn or not hrp or not hum then
+		if bv then bv:Destroy(); bv = nil end
+		if bg then bg:Destroy(); bg = nil end
+		if hum then hum.PlatformStand = false end
+		return
+	end
+	if not bv or bv.Parent ~= hrp then
+		bv = Instance.new("BodyVelocity", hrp)
+		bv.MaxForce = Vector3.new(9e9, 9e9, 9e9)
+		bg = Instance.new("BodyGyro", hrp)
+		bg.MaxTorque = Vector3.new(9e9, 9e9, 9e9)
+		bg.P = 9e4
+	end
+	hum.PlatformStand = true
+	local cam = workspace.CurrentCamera
+	bg.CFrame = cam.CFrame
+	bv.Velocity = (hum.MoveDirection.Magnitude > 0) and (cam.CFrame.LookVector * State.FlySpd) or Vector3.new(0, 1.2, 0)
+end)]], v, hub and "false" or "true", v),
+			hub and string.format([[AddToggle("Fly Mode (%d)", false, function(v) State.FlyOn = v end)]], v) or nil
+		end,
+	},
+	{
+		id = "noclip",
+		keys = { "noclip", "xuyen tuong", "no clip", "through wall" },
+		name = "Noclip",
+		build = function(_, hub)
+			return string.format([[
+-- Noclip
+State.NoclipOn = %s
+RunService.Stepped:Connect(function()
+	if State.NoclipOn and LocalPlayer.Character then
+		for _, p in ipairs(LocalPlayer.Character:GetDescendants()) do
+			if p:IsA("BasePart") then p.CanCollide = false end
+		end
+	end
+end)]], hub and "false" or "true"),
+			hub and [[AddToggle("Noclip (No Collision)", false, function(v) State.NoclipOn = v end)]] or nil
+		end,
+	},
+	{
+		id = "esp",
+		keys = { "esp", "highlight", "nhin xuyen", "wallhack", "see players" },
+		name = "Player ESP",
+		build = function(_, hub)
+			return string.format([[
+-- Player ESP
+State.EspOn = %s
+local espCache = {}
+local function RefreshESP()
+	for _, list in pairs(espCache) do
+		for _, o in ipairs(list) do pcall(function() o:Destroy() end) end
+	end
+	espCache = {}
+	if not State.EspOn then return end
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer and plr.Character and plr.Character:FindFirstChild("Head") then
+			local hl = Instance.new("Highlight", plr.Character)
+			hl.FillColor = Color3.fromRGB(52, 211, 153)
+			hl.FillTransparency = 0.45
+			local bb = Instance.new("BillboardGui", plr.Character.Head)
+			bb.Size = UDim2.fromOffset(120, 26)
+			bb.StudsOffset = Vector3.new(0, 2.5, 0)
+			bb.AlwaysOnTop = true
+			local txt = Instance.new("TextLabel", bb)
+			txt.Size = UDim2.new(1, 0, 1, 0)
+			txt.BackgroundTransparency = 1
+			txt.TextColor3 = Color3.fromRGB(52, 211, 153)
+			txt.Font = Enum.Font.GothamBold
+			txt.TextSize = 11
+			txt.Text = plr.DisplayName
+			espCache[plr] = { hl, bb }
+		end
+	end
+end
+if State.EspOn then RefreshESP() end]], hub and "false" or "true"),
+			hub and [[AddToggle("Player ESP", false, function(v) State.EspOn = v; RefreshESP() end)]] or nil
+		end,
+	},
+	{
+		id = "autofarm",
+		keys = { "farm", "auto farm", "danh quai", "kill aura", "npc", "attack" },
+		name = "Auto Farm",
+		build = function(_, hub)
+			return string.format([[
+-- Auto Farm Nearest Target
+State.FarmOn = %s
+task.spawn(function()
+	while task.wait(0.15) do
+		if State.FarmOn then
+			local char = LocalPlayer.Character
+			local hrp = char and char:FindFirstChild("HumanoidRootPart")
+			if hrp then
+				local best, dist = nil, 250
+				for _, m in ipairs(workspace:GetDescendants()) do
+					if m:IsA("Model") and m ~= char and not Players:GetPlayerFromCharacter(m) then
+						local h = m:FindFirstChildOfClass("Humanoid")
+						local r = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
+						if h and r and h.Health > 0 and (hrp.Position - r.Position).Magnitude < dist then
+							dist = (hrp.Position - r.Position).Magnitude
+							best = r
+						end
+					end
+				end
+				if best then
+					hrp.CFrame = best.CFrame * CFrame.new(0, 0, 3.5)
+					local tool = char:FindFirstChildOfClass("Tool") or LocalPlayer.Backpack:FindFirstChildOfClass("Tool")
+					if tool then tool.Parent = char; pcall(function() tool:Activate() end) end
+				end
+			end
+		end
+	end
+end)]], hub and "false" or "true"),
+			hub and [[AddToggle("Auto Farm Nearest", false, function(v) State.FarmOn = v end)]] or nil
+		end,
+	},
+	{
+		id = "antiafk",
+		keys = { "afk", "anti afk", "chong kick", "idle" },
+		name = "Anti-AFK",
+		build = function(_, hub)
+			return [[
+-- Anti-AFK
+State.AfkOn = true
+local VirtualUser = game:GetService("VirtualUser")
+LocalPlayer.Idled:Connect(function()
+	if State.AfkOn then
+		VirtualUser:CaptureController()
+		VirtualUser:ClickButton2(Vector2.new())
+	end
+end)]],
+			hub and [[AddToggle("Anti-AFK Protection", true, function(v) State.AfkOn = v end)]] or nil
+		end,
+	},
+}
+
+local function buildOfflineFullScript(rawPrompt)
+	local low = stripVN(rawPrompt)
+	local chosen, seen = {}, {}
+	local isAll = low:find("tat ca", 1, true) or low:find("tong hop", 1, true) or low:find("full", 1, true) or low:find("all", 1, true)
+
+	for _, m in ipairs(MODULES) do
+		if isAll then
+			seen[m.id] = true
+			table.insert(chosen, m)
+		else
+			for _, kw in ipairs(m.keys) do
+				if low:find(kw, 1, true) and not seen[m.id] then
+					seen[m.id] = true
+					table.insert(chosen, m)
+					break
+				end
+			end
+		end
+	end
+
+	if #chosen == 0 then
+		for _, m in ipairs(MODULES) do
+			table.insert(chosen, m)
+		end
+	end
+
+	local useHub = (#chosen >= 2) or low:find("menu", 1, true) or low:find("ui", 1, true) or low:find("hub", 1, true)
+	local accentColor = "Color3.fromRGB(52, 211, 153)"
+	if low:find("tim", 1, true) or low:find("purple", 1, true) then
+		accentColor = "Color3.fromRGB(168, 85, 247)"
+	elseif low:find("do", 1, true) or low:find("red", 1, true) then
+		accentColor = "Color3.fromRGB(244, 63, 94)"
+	elseif low:find("xanh duong", 1, true) or low:find("cyan", 1, true) or low:find("blue", 1, true) then
+		accentColor = "Color3.fromRGB(56, 189, 248)"
+	end
+
+	local out = {
+		"-- GAU STUDIO AI - COMPLETE LUAU SCRIPT",
+		'local Players = game:GetService("Players")',
+		'local RunService = game:GetService("RunService")',
+		'local CoreGui = game:GetService("CoreGui")',
+		"local LocalPlayer = Players.LocalPlayer",
+		"local State = {}",
+		"",
+	}
+
+	if useHub then
+		table.insert(out, string.format([[local ACCENT = %s
+local parentUi = (gethui and gethui()) or CoreGui
+pcall(function() if parentUi:FindFirstChild("GauFullHub") then parentUi.GauFullHub:Destroy() end end)
+local gui = Instance.new("ScreenGui", parentUi)
+gui.Name = "GauFullHub"
+gui.ResetOnSpawn = false
+
+local pill = Instance.new("TextButton", gui)
+pill.Size = UDim2.fromOffset(78, 26)
+pill.Position = UDim2.new(0.02, 0, 0.2, 0)
+pill.BackgroundColor3 = Color3.fromRGB(18, 25, 33)
+pill.TextColor3 = ACCENT
+pill.Font = Enum.Font.GothamBold
+pill.TextSize = 10
+pill.Text = "✦ MENU"
+pill.Active = true
+pill.Draggable = true
+Instance.new("UICorner", pill).CornerRadius = UDim.new(0, 13)
+Instance.new("UIStroke", pill).Color = ACCENT
+
+local win = Instance.new("Frame", gui)
+win.Size = UDim2.fromOffset(275, 290)
+win.Position = UDim2.new(0.5, -137, 0.5, -145)
+win.BackgroundColor3 = Color3.fromRGB(11, 16, 21)
+win.Active = true
+win.Draggable = true
+Instance.new("UICorner", win).CornerRadius = UDim.new(0, 11)
+Instance.new("UIStroke", win).Color = ACCENT
+
+local top = Instance.new("Frame", win)
+top.Size = UDim2.new(1, 0, 0, 30)
+top.BackgroundColor3 = Color3.fromRGB(18, 25, 33)
+Instance.new("UICorner", top).CornerRadius = UDim.new(0, 11)
+
+local title = Instance.new("TextLabel", top)
+title.Size = UDim2.new(1, -36, 1, 0)
+title.Position = UDim2.fromOffset(10, 0)
+title.BackgroundTransparency = 1
+title.Text = "✦ GAU HUB"
+title.TextColor3 = ACCENT
+title.Font = Enum.Font.GothamBold
+title.TextSize = 11
+title.TextXAlignment = Enum.TextXAlignment.Left
+
+local close = Instance.new("TextButton", top)
+close.Size = UDim2.fromOffset(22, 20)
+close.Position = UDim2.new(1, -26, 0.5, -10)
+close.BackgroundColor3 = Color3.fromRGB(48, 22, 28)
+close.TextColor3 = Color3.fromRGB(251, 113, 133)
+close.Text = "✕"
+close.Font = Enum.Font.GothamBold
+close.TextSize = 10
+Instance.new("UICorner", close).CornerRadius = UDim.new(0, 5)
+close.MouseButton1Click:Connect(function() win.Visible = false end)
+pill.MouseButton1Click:Connect(function() win.Visible = not win.Visible end)
+
+local scroll = Instance.new("ScrollingFrame", win)
+scroll.Size = UDim2.new(1, -10, 1, -36)
+scroll.Position = UDim2.fromOffset(5, 33)
+scroll.BackgroundTransparency = 1
+scroll.ScrollBarThickness = 3
+local lay = Instance.new("UIListLayout", scroll)
+lay.Padding = UDim.new(0, 5)
+lay:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+	scroll.CanvasSize = UDim2.new(0, 0, 0, lay.AbsoluteContentSize.Y + 6)
+end)
+
+local function AddToggle(label, def, cb)
+	local on = def == true
+	local b = Instance.new("TextButton", scroll)
+	b.Size = UDim2.new(1, -4, 0, 28)
+	b.BackgroundColor3 = on and Color3.fromRGB(20, 48, 44) or Color3.fromRGB(18, 25, 33)
+	b.TextColor3 = on and ACCENT or Color3.fromRGB(241, 245, 249)
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 10
+	b.Text = (on and "🟢 " or "⚪ ") .. label
+	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+	b.MouseButton1Click:Connect(function()
+		on = not on
+		b.BackgroundColor3 = on and Color3.fromRGB(20, 48, 44) or Color3.fromRGB(18, 25, 33)
+		b.TextColor3 = on and ACCENT or Color3.fromRGB(241, 245, 249)
+		b.Text = (on and "🟢 " or "⚪ ") .. label
+		pcall(cb, on)
+	end)
+end
+]], accentColor))
+	end
+
+	local hooks, names = {}, {}
+	for _, m in ipairs(chosen) do
+		local codeBlock, hook = m.build(low, useHub)
+		table.insert(out, codeBlock)
+		if hook then table.insert(hooks, hook) end
+		table.insert(names, m.name)
+	end
+
+	if useHub then
+		table.insert(out, "")
+		for _, h in ipairs(hooks) do table.insert(out, h) end
+	end
+
+	return table.concat(out, "\n"), names
+end
+
+local function patchContextCode(codeStr, reqText, lang)
+	local code = tostring(codeStr or "")
+	local low = stripVN(reqText)
+	local isEn = (lang == "en")
+	local changes = {}
+
+	if low:find("tim", 1, true) or low:find("purple", 1, true) then
+		code = code:gsub("Color3%.fromRGB%(52,%s*211,%s*153%)", "Color3.fromRGB(168, 85, 247)")
+		table.insert(changes, isEn and "Changed theme to Purple" or "Đổi giao diện sang màu Tím Neon")
+	elseif low:find("do", 1, true) or low:find("red", 1, true) then
+		code = code:gsub("Color3%.fromRGB%(52,%s*211,%s*153%)", "Color3.fromRGB(244, 63, 94)")
+		table.insert(changes, isEn and "Changed theme to Red" or "Đổi giao diện sang màu Đỏ")
+	elseif low:find("xanh duong", 1, true) or low:find("cyan", 1, true) or low:find("blue", 1, true) then
+		code = code:gsub("Color3%.fromRGB%(52,%s*211,%s*153%)", "Color3.fromRGB(56, 189, 248)")
+		table.insert(changes, isEn and "Changed theme to Cyan" or "Đổi giao diện sang màu Xanh Cyan")
+	end
+
+	local num = low:match("(%d+)")
+	if num then
+		if low:find("speed", 1, true) or low:find("toc do", 1, true) then
+			code = code:gsub("(State%.SpeedVal%s*=%s*)%d+", "%1" .. num)
+			table.insert(changes, (isEn and "Set Speed = " or "Chỉnh Speed = ") .. num)
+		elseif low:find("jump", 1, true) or low:find("nhay", 1, true) then
+			code = code:gsub("(State%.JumpVal%s*=%s*)%d+", "%1" .. num)
+			table.insert(changes, (isEn and "Set Jump = " or "Chỉnh Jump = ") .. num)
+		elseif low:find("fly", 1, true) or low:find("bay", 1, true) then
+			code = code:gsub("(State%.FlySpd%s*=%s*)%d+", "%1" .. num)
+			table.insert(changes, (isEn and "Set Fly = " or "Chỉnh Fly = ") .. num)
+		end
+	end
+
+	code = code:gsub("([^%w_])wait%(", "%1task.wait(")
+	code = code:gsub("game%.Players%.LocalPlayer", 'game:GetService("Players").LocalPlayer')
+
+	if type(loadstring) == "function" then
+		local fn, err = loadstring(code)
+		if not fn and err then
+			if tostring(err):find("'end' expected") then
+				code = code .. "\nend"
+				table.insert(changes, isEn and "Added missing 'end'" or "Tự bổ sung 'end' bị thiếu")
+			else
+				table.insert(changes, (isEn and "Luau warning: " or "Cảnh báo Luau: ") .. tostring(err))
+			end
+		else
+			table.insert(changes, isEn and "Luau syntax verified OK" or "Kiểm tra cú pháp Luau OK")
+		end
+	end
+
+	return code, changes
+end
+
+local function smartChat(rawQuestion)
+	local q = trim(rawQuestion)
+	local lang = detectLanguage(q)
+	if Memory.preferredLang and not q:find("[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]") then
+		lang = Memory.preferredLang
+	end
+
+	local low = stripVN(q)
+
+	if low:find("tieng anh", 1, true) or low:find("speak english", 1, true) or low:find("in english", 1, true) or low:find("use english", 1, true) then
+		Memory.preferredLang = "en"
+		saveMemory()
+		local ans = string.format("Got it, %s! 😎🇬🇧 From now on I'll chat and write explanations in **English**! How can I help you today? 🚀✨", callName("en"))
+		pushTurn("user", q)
+		pushTurn("assistant", ans)
+		return "🌐 Language: English", ans
+	elseif low:find("tieng viet", 1, true) or low:find("noi tieng viet", 1, true) or low:find("vietnamese", 1, true) then
+		Memory.preferredLang = "vi"
+		saveMemory()
+		local ans = string.format("Okela %s! 😎🇻🇳 Từ giờ mình sẽ trò chuyện và giải thích bằng **Tiếng Việt** nha! Cần làm script gì cứ nhắn nhé! 🚀✨", callName("vi"))
+		pushTurn("user", q)
+		pushTurn("assistant", ans)
+		return "🌐 Ngôn ngữ: Tiếng Việt", ans
+	elseif low:find("tieng nhat", 1, true) or low:find("japanese", 1, true) then
+		Memory.preferredLang = "ja"
+		saveMemory()
+		local ans = "了解です！😎🇯🇵 これからは日本語でお話ししますね。どんなスクリプトを作りますか？✨"
+		pushTurn("user", q)
+		pushTurn("assistant", ans)
+		return "🌐 言語: 日本語", ans
+	elseif low:find("tieng han", 1, true) or low:find("korean", 1, true) then
+		Memory.preferredLang = "ko"
+		saveMemory()
+		local ans = "알겠습니다! 😎🇰🇷 이제부터 한국어로 대화할게요. 어떤 스크립트를 만들어 드릴까요? ✨"
+		pushTurn("user", q)
+		pushTurn("assistant", ans)
+		return "🌐 언어: 한국어", ans
+	elseif low:find("tieng trung", 1, true) or low:find("chinese", 1, true) then
+		Memory.preferredLang = "zh"
+		saveMemory()
+		local ans = "好的！😎🇨🇳 接下来我会用中文和你交流。你需要生成什么 Roblox 脚本呢？✨"
+		pushTurn("user", q)
+		pushTurn("assistant", ans)
+		return "🌐 语言: 中文", ans
+	elseif low:find("auto lang", 1, true) or low:find("tu dong ngon ngu", 1, true) then
+		Memory.preferredLang = nil
+		saveMemory()
+		local ans = "Đã bật chế độ **Tự động nhận diện ngôn ngữ** (Auto-Detect) 🌍✨ Bạn nhắn tiếng Việt hay tiếng Anh mình đều trả lời đúng ngôn ngữ đó!"
+		pushTurn("user", q)
+		pushTurn("assistant", ans)
+		return "🌍 Auto Language", ans
+	end
+
+	if q == "" then
+		if lang == "en" then
+			return "🤖 GAU AI", "Hey " .. callName("en") .. "! 😊 Ask me anything or tell me what Roblox Luau script you want to build! ✨"
+		end
+		return "🤖 GAU AI", "Chào " .. callName("vi") .. "! 😊 Bạn đang muốn làm script gì hay cần mình nhớ điều gì cứ nhắn tự nhiên nhé! ✨"
+	end
+
+	local askNameEn = low:find("what is my name", 1, true) or low:find("whats my name", 1, true)
+		or low:find("what's my name", 1, true) or low:find("do you know my name", 1, true)
+		or low:find("who am i", 1, true)
+	local askNameVi = low:find("toi ten gi", 1, true) or low:find("ten toi la gi", 1, true)
+		or low:find("minh ten gi", 1, true) or low:find("ten minh la gi", 1, true)
+		or low:find("biet ten toi", 1, true) or low:find("biet ten minh", 1, true)
+
+	if askNameEn or askNameVi then
+		local useEn = askNameEn or (lang == "en")
+		if Memory.userName and Memory.userName ~= "" then
+			local ans = useEn
+				and string.format("Your name is **%s**, of course! 😎✨ What script should we build next, %s? 🚀", Memory.userName, Memory.userName)
+				or string.format("Tên của bạn là **%s** chứ ai nữa 😎✨ %s đang muốn làm tiếp script gì nào? 🚀", Memory.userName, Memory.userName)
+			pushTurn("user", q)
+			pushTurn("assistant", ans)
+			return useEn and "🧠 GAU AI Memory" or "🧠 Trí nhớ GAU AI", ans
+		else
+			local ans = useEn
+				and "I don't know your name yet 😅 Could you tell me your name? (For example: \"My name is Leo\") 😊✨"
+				or "Mình chưa biết tên của bạn 😅 Bạn có thể nói tên cho mình biết không? (Ví dụ: \"Tên mình là Gấu\") 😊✨"
+			pushTurn("user", q)
+			pushTurn("assistant", ans)
+			return "🤔 GAU AI", ans
+		end
+	end
+
+	local nameMatch = q:match("[Tt]ên%s+[tm]ôi%s+là%s+([^%.!?,;\n]+)")
+		or q:match("[Tt]ên%s+mình%s+là%s+([^%.!?,;\n]+)")
+		or q:match("[Mm]ình%s+tên%s+là%s+([^%.!?,;\n]+)")
+		or q:match("[Tt]ôi%s+tên%s+là%s+([^%.!?,;\n]+)")
+		or q:match("[Gg]ọi%s+[tm]ôi%s+là%s+([^%.!?,;\n]+)")
+		or q:match("[Gg]ọi%s+mình%s+là%s+([^%.!?,;\n]+)")
+		or q:match("[Mm]y%s+name%s+is%s+([^%.!?,;\n]+)")
+		or q:match("[Cc]all%s+me%s+([^%.!?,;\n]+)")
+		or q:match("[Ii]%s+am%s+([A-Z][%w_%-]+)")
+		or q:match("[Ii]'m%s+([A-Z][%w_%-]+)")
+
+	if nameMatch then
+		nameMatch = trim(nameMatch):gsub("^[\"']+", ""):gsub("[\"']+$", "")
+		if nameMatch ~= "" and #nameMatch <= 32 then
+			Memory.userName = nameMatch
+			saveMemory()
+			local ans = (lang == "en")
+				and string.format("Got it **%s**, I've saved your name to memory! 😄🎉 Nice to meet you, %s! 🤝✨", Memory.userName, Memory.userName)
+				or string.format("Okela **%s**, mình lưu tên bạn vào bộ nhớ rồi nha! 😄🎉 Từ giờ mình sẽ gọi %s bằng tên này luôn! 🤝✨", Memory.userName, Memory.userName)
+			pushTurn("user", q)
+			pushTurn("assistant", ans)
+			return (lang == "en") and "✅ Name Saved!" or "✅ Đã nhớ tên bạn!", ans
+		end
+	end
+
+	local memo = q:match("[Nn]hớ%s+rằng%s+(.+)") or q:match("[Gg]hi%s+nhớ%s+(.+)")
+		or q:match("[Rr]emember%s+that%s+(.+)") or q:match("[Rr]emember%s+(.+)")
+	if memo and trim(memo) ~= "" then
+		table.insert(Memory.notes, trim(memo))
+		saveMemory()
+		local ans = (lang == "en")
+			and string.format("Noted for you, %s: \"%s\" 📝✅", callName("en"), trim(memo))
+			or string.format("Mình đã ghi nhớ cho %s rồi nha: \"%s\" 📝✅", callName("vi"), trim(memo))
+		pushTurn("user", q)
+		pushTurn("assistant", ans)
+		return (lang == "en") and "📝 Note Saved" or "📝 Đã lưu ghi nhớ", ans
+	end
+
+	local onlineReply = tryOnlineSmartLLM(q, lang)
+	if onlineReply then
+		local extractedCode = onlineReply:match("```[lL]?[uU]?[aA]?%s*\n(.-)\n```")
+		if extractedCode and extractedCode:match("%S") then
+			Memory.lastScript = extractedCode
+		elseif onlineReply:find("game:GetService", 1, true) or onlineReply:find("Instance%.new", 1, true) then
+			Memory.lastScript = onlineReply
+		end
+		pushTurn("user", q)
+		pushTurn("assistant", onlineReply)
+		return "🌐 GAU AI (" .. (LANG_NAMES[lang] or "Online") .. ")", onlineReply
+	end
+
+	local isEn = (lang == "en")
+	local isFollowUpEdit = Memory.lastScript and (
+		low:find("sua", 1, true) or low:find("fix", 1, true) or low:find("loi", 1, true)
+		or low:find("error", 1, true) or low:find("bug", 1, true)
+		or low:find("doi sang", 1, true) or low:find("change", 1, true)
+		or low:find("mau ", 1, true) or low:find("color", 1, true)
+		or low:find("chinh ", 1, true) or low:find("set ", 1, true)
+	)
+
+	if isFollowUpEdit or q:find("local ", 1, true) or q:find("function", 1, true) then
+		local targetSrc = (q:find("local ", 1, true) or q:find("function", 1, true)) and q or Memory.lastScript
+		local patched, notes = patchContextCode(targetSrc, q, lang)
+		Memory.lastScript = patched
+		local ans = isEn
+			and string.format("Updated your script right away, %s! 😎⚡\n📌 Changes: %s\n\n%s\n\n💡 Tap [Sao chép] or [Lưu] below to use it! ✨", callName("en"), table.concat(notes, " • "), patched)
+			or string.format("Mình đã chỉnh lại theo đúng ý %s rồi đây! 😎⚡\n📌 Cập nhật: %s\n\n%s\n\n💡 Bấm [Sao chép] hoặc [Lưu] bên dưới để dùng ngay nha! ✨", callName("vi"), table.concat(notes, " • "), patched)
+		pushTurn("user", q)
+		pushTurn("assistant", ans)
+		return isEn and "🛠️ Script Patched" or "🛠️ Đã chỉnh sửa code", ans
+	end
+
+	local isScriptAsk = low:find("tao", 1, true) or low:find("make", 1, true) or low:find("create", 1, true)
+		or low:find("script", 1, true) or low:find("code", 1, true)
+		or low:find("hub", 1, true) or low:find("menu", 1, true) or low:find("farm", 1, true)
+		or low:find("speed", 1, true) or low:find("jump", 1, true) or low:find("fly", 1, true)
+		or low:find("esp", 1, true) or low:find("noclip", 1, true) or low:find("afk", 1, true)
+
+	if not isScriptAsk then
+		local a, op, b = low:match("(%d+%.?%d*)%s*([%+%-/%*xX])%s*(%d+%.?%d*)")
+		if a and op and b then
+			local n1, n2 = tonumber(a), tonumber(b)
+			local res = (op == "+" and n1 + n2) or (op == "-" and n1 - n2) or ((op == "*" or op == "x" or op == "X") and n1 * n2) or (n2 ~= 0 and n1 / n2 or nil)
+			if res then
+				local ans = isEn
+					and string.format("That equals **%s**, %s! 😎🧮", tostring(res), callName("en"))
+					or string.format("Bằng **%s** nha %s! 😎🧮", tostring(res), callName("vi"))
+				pushTurn("user", q)
+				pushTurn("assistant", ans)
+				return "🧮 Quick Math", ans
+			end
+		end
+
+		local ans = isEn
+			and string.format("Hey %s! 😄👋 Tell me what full Luau script you need (e.g., \"Create a purple menu hub with fly, esp, and auto farm\") or chat with me in any language! 🚀✨", callName("en"))
+			or string.format("Chào %s! 😄👋 Bạn muốn mình dựng full script gì (vd: \"Tạo full script fly, esp, farm có menu màu tím\") hoặc chat tiếng Anh/Việt gì cứ nhắn nhé! 🚀✨", callName("vi"))
+		pushTurn("user", q)
+		pushTurn("assistant", ans)
+		return "👋 GAU AI", ans
+	end
+
+	local fullScript, featList = buildOfflineFullScript(q)
+	Memory.lastScript = fullScript
+	Memory.lastTopic = table.concat(featList, ", ")
+
+	local finalAns = isEn
+		and string.format("Here is your 100%% COMPLETE script (%s), %s! 😎🔥\n\n%s\n\n💬 Want to change colors (e.g. \"change to purple\"), tweak speed, or fix anything? Just reply below! ✨", Memory.lastTopic, callName("en"), fullScript)
+		or string.format("Mình đã dựng FULL 100%% script (%s) cho %s rồi đây! 😎🔥\n\n%s\n\n💬 %s muốn đổi màu (vd: \"đổi sang màu tím\"), chỉnh thông số hay sửa lỗi gì thì nhắn tiếp ngay bên dưới nhé! ✨", Memory.lastTopic, callName("vi"), fullScript, callName("vi"))
+	pushTurn("user", q)
+	pushTurn("assistant", finalAns)
+	return "⚡ FULL SCRIPT • " .. tostring(#featList) .. " features", finalAns
+end
+
+local function quickModifyCode(sourceCode, cmdText)
+	local t0 = os.clock()
+	local code = tostring(sourceCode or "")
+	local req = tostring(cmdText or ""):match("^%s*(.-)%s*$")
+	local low = req:lower()
+
+	if req == "" then
+		return false, "Nhập lệnh (vd: đổi discord, đổi link, xóa comment)...", 0
+	end
+
+	local notes = {}
+	local urls = extractUrls(req)
+	local quotes = {}
+	for q in req:gmatch('"([^"]+)"') do table.insert(quotes, q) end
+	if #quotes == 0 then
+		for q in req:gmatch("'([^']+)'") do table.insert(quotes, q) end
+	end
+
+	if #quotes >= 2 then
+		local nextCode, c = plainReplaceAll(code, quotes[1], quotes[2])
+		if c > 0 then
+			code = nextCode
+			table.insert(notes, string.format('Thay "%s" -> "%s" (%d)', quotes[1], quotes[2], c))
+		end
+	end
+
+	if low:find("discord", 1, true) then
+		local targetDisc = urls[1] or DEFAULT_DISCORD_LINK
+		local total = 0
+		for _, u in ipairs(extractUrls(code)) do
+			local lu = u:lower()
+			if lu:find("discord.gg", 1, true) or lu:find("discord.com", 1, true) then
+				local n
+				code, n = plainReplaceAll(code, u, targetDisc)
+				total += n
+			end
+		end
+		if total > 0 then table.insert(notes, string.format("Đổi %d link Discord", total)) end
+	end
+
+	if low:find("load", 1, true) or low:find("httpget", 1, true) or low:find("script", 1, true) or low:find("link", 1, true) then
+		local targetScr = urls[#urls] or urls[1] or DEFAULT_SCRIPT_LINK
+		if targetScr and not targetScr:lower():find("discord", 1, true) then
+			local total = 0
+			for _, u in ipairs(extractUrls(code)) do
+				local lu = u:lower()
+				if not lu:find("discord.gg", 1, true) and not lu:find("discord.com", 1, true) and u ~= targetScr then
+					local n
+					code, n = plainReplaceAll(code, u, targetScr)
+					total += n
+				end
+			end
+			if total > 0 then table.insert(notes, string.format("Đổi %d link script", total)) end
+		end
+	end
+
+	for oldU, newU in pairs(CUSTOM_LINK_MAP) do
+		local nextCode, c = plainReplaceAll(code, oldU, newU)
+		if c > 0 then
+			code = nextCode
+			table.insert(notes, string.format("Map %d link", c))
+		end
+	end
+
+	if low:find("xóa comment", 1, true) or low:find("xoa comment", 1, true) or low:find("làm gọn", 1, true) then
+		local kept = {}
+		for line in (code .. "\n"):gmatch("(.-)\n") do
+			local tr = line:match("^%s*(.-)%s*$")
+			if tr ~= "" and not tr:match("^%-%-") then
+				table.insert(kept, line)
+			end
+		end
+		code = table.concat(kept, "\n")
+		table.insert(notes, "Xóa comment")
+	end
+
+	if type(loadstring) == "function" then
+		local fn, synErr = loadstring(code)
+		if not fn and synErr then
+			table.insert(notes, "Lỗi cú pháp: " .. tostring(synErr))
+		else
+			table.insert(notes, "Luau OK")
+		end
+	end
+
+	local ms = math.max(1, math.floor((os.clock() - t0) * 1000))
+	if #notes == 0 then
+		return true, code, "Dùng [Đổi Link] hoặc ghi \"cũ\" thành \"mới\"", ms
+	end
+	return true, code, table.concat(notes, " • "), ms
+end
+
+-- ============================================================================
+-- 3. GIAO DIỆN NEO-MINT GLASS COMPACT (GỌN, SÁNG SỦA, DỄ THAO TÁC)
+-- ============================================================================
+local parentTarget = (gethui and gethui()) or CoreGui
+pcall(function()
+	local old = parentTarget:FindFirstChild(STUDIO_GUI_NAME)
+	if old then old:Destroy() end
+end)
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = STUDIO_GUI_NAME
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+local okParent = pcall(function() screenGui.Parent = parentTarget end)
+if not okParent or not screenGui.Parent then
+	if not PlayerGui and LocalPlayer then
+		PlayerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	end
+	if PlayerGui then screenGui.Parent = PlayerGui end
+end
+
+local P_BG       = Color3.fromRGB(11, 16, 21)
+local P_PANEL    = Color3.fromRGB(18, 25, 33)
+local P_CARD     = Color3.fromRGB(25, 35, 46)
+local P_MINT     = Color3.fromRGB(52, 211, 153)
+local P_MINT_DIM = Color3.fromRGB(16, 68, 56)
+local P_WHITE    = Color3.fromRGB(241, 245, 249)
+local P_GRAY     = Color3.fromRGB(148, 163, 184)
+local P_LINE     = Color3.fromRGB(40, 54, 69)
+
+local function addRadius(obj, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r or 8)
+	c.Parent = obj
+	return c
+end
+
+local function addBorder(obj, col, thick, trans)
+	local s = Instance.new("UIStroke")
+	s.Color = col or P_LINE
+	s.Thickness = thick or 1
+	s.Transparency = trans or 0.25
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Parent = obj
+	return s
+end
+
+local floatPill = Instance.new("TextButton")
+floatPill.Name = "GauNeoMintPill"
+floatPill.Size = UDim2.fromOffset(74, 26)
+floatPill.Position = UDim2.new(0.02, 0, 0.15, 0)
+floatPill.BackgroundColor3 = P_PANEL
+floatPill.TextColor3 = P_MINT
+floatPill.Font = Enum.Font.GothamBold
+floatPill.TextSize = 10
+floatPill.Text = "✦ GAU"
+floatPill.BorderSizePixel = 0
+floatPill.Active = true
+floatPill.ZIndex = 30
+floatPill.Parent = screenGui
+addRadius(floatPill, 13)
+addBorder(floatPill, P_MINT, 1.2, 0.15)
+
+local isLandscape = true
+local SIZE_LAND = UDim2.new(0, 456, 0, 304)
+local SIZE_PORT = UDim2.new(0, 310, 0, 426)
+
+local mainCard = Instance.new("Frame")
+mainCard.Name = "GauNeoMintCard"
+mainCard.Size = SIZE_LAND
+mainCard.Position = UDim2.new(0.5, -228, 0.5, -152)
+mainCard.BackgroundColor3 = P_BG
+mainCard.BorderSizePixel = 0
+mainCard.Active = true
+mainCard.Visible = true
+mainCard.ClipsDescendants = true
+mainCard.Parent = screenGui
+addRadius(mainCard, 12)
+addBorder(mainCard, P_MINT, 1.25, 0.22)
+
+local topBar = Instance.new("Frame")
+topBar.Size = UDim2.new(1, 0, 0, 32)
+topBar.BackgroundColor3 = P_PANEL
+topBar.BorderSizePixel = 0
+topBar.Active = true
+topBar.Parent = mainCard
+
+local titleLbl = Instance.new("TextLabel")
+titleLbl.Size = UDim2.fromOffset(78, 32)
+titleLbl.Position = UDim2.fromOffset(9, 0)
+titleLbl.BackgroundTransparency = 1
+titleLbl.Text = "✦ GAU V35"
+titleLbl.TextColor3 = P_MINT
+titleLbl.Font = Enum.Font.GothamBold
+titleLbl.TextSize = 11
+titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+titleLbl.Parent = topBar
+
+local tabGroup = Instance.new("Frame")
+tabGroup.Size = UDim2.new(1, -166, 0, 22)
+tabGroup.Position = UDim2.new(0, 88, 0.5, -11)
+tabGroup.BackgroundColor3 = P_BG
+tabGroup.BorderSizePixel = 0
+tabGroup.Parent = topBar
+addRadius(tabGroup, 6)
+addBorder(tabGroup, P_LINE, 1, 0.4)
+
+local function createTabBtn(txt, idx)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(0.333, -2, 1, -4)
+	b.Position = UDim2.new((idx - 1) * 0.333, 2, 0, 2)
+	b.BackgroundColor3 = (idx == 1) and P_MINT_DIM or P_BG
+	b.BackgroundTransparency = (idx == 1) and 0 or 1
+	b.TextColor3 = (idx == 1) and P_MINT or P_GRAY
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 10
+	b.Text = txt
+	b.BorderSizePixel = 0
+	b.Parent = tabGroup
+	addRadius(b, 5)
+	return b
+end
+
+local tab1 = createTabBtn("Code", 1)
+local tab2 = createTabBtn("Ảnh", 2)
+local tab3 = createTabBtn("AI", 3)
+
+local rotBtn = Instance.new("TextButton")
+rotBtn.Size = UDim2.fromOffset(44, 22)
+rotBtn.Position = UDim2.new(1, -76, 0.5, -11)
+rotBtn.BackgroundColor3 = P_CARD
+rotBtn.TextColor3 = P_WHITE
+rotBtn.Font = Enum.Font.GothamBold
+rotBtn.TextSize = 9
+rotBtn.Text = "↔️"
+rotBtn.BorderSizePixel = 0
+rotBtn.Parent = topBar
+addRadius(rotBtn, 6)
+
+local exitBtn = Instance.new("TextButton")
+exitBtn.Size = UDim2.fromOffset(24, 22)
+exitBtn.Position = UDim2.new(1, -28, 0.5, -11)
+exitBtn.BackgroundColor3 = Color3.fromRGB(48, 22, 28)
+exitBtn.TextColor3 = Color3.fromRGB(251, 113, 133)
+exitBtn.Font = Enum.Font.GothamBold
+exitBtn.TextSize = 10
+exitBtn.Text = "✕"
+exitBtn.BorderSizePixel = 0
+exitBtn.Parent = topBar
+addRadius(exitBtn, 6)
+
+local body = Instance.new("Frame")
+body.Size = UDim2.new(1, -12, 1, -38)
+body.Position = UDim2.fromOffset(6, 35)
+body.BackgroundTransparency = 1
+body.Parent = mainCard
+
+local pageCode = Instance.new("Frame")
+pageCode.Size = UDim2.new(1, 0, 1, 0)
+pageCode.BackgroundTransparency = 1
+pageCode.Visible = true
+pageCode.Parent = body
+
+local pageImg = Instance.new("Frame")
+pageImg.Size = UDim2.new(1, 0, 1, 0)
+pageImg.BackgroundTransparency = 1
+pageImg.Visible = false
+pageImg.Parent = body
+
+local pageAi = Instance.new("Frame")
+pageAi.Size = UDim2.new(1, 0, 1, 0)
+pageAi.BackgroundTransparency = 1
+pageAi.Visible = false
+pageAi.Parent = body
+
+local function selectPage(idx)
+	pageCode.Visible = (idx == 1)
+	pageImg.Visible  = (idx == 2)
+	pageAi.Visible   = (idx == 3)
+
+	local list = { tab1, tab2, tab3 }
+	for i, btn in ipairs(list) do
+		local active = (i == idx)
+		btn.BackgroundColor3 = active and P_MINT_DIM or P_BG
+		btn.BackgroundTransparency = active and 0 or 1
+		btn.TextColor3 = active and P_MINT or P_GRAY
+	end
+end
+
+tab1.MouseButton1Click:Connect(function() selectPage(1) end)
+tab2.MouseButton1Click:Connect(function() selectPage(2) end)
+tab3.MouseButton1Click:Connect(function() selectPage(3) end)
+
+rotBtn.MouseButton1Click:Connect(function()
+	isLandscape = not isLandscape
+	local target = isLandscape and SIZE_LAND or SIZE_PORT
+	rotBtn.Text = isLandscape and "↔️" or "↕️"
+	TweenService:Create(mainCard, TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		Size = target,
+		Position = UDim2.new(0.5, -target.X.Offset / 2, 0.5, -target.Y.Offset / 2),
+	}):Play()
+end)
+
+-- ============================================================================
+-- 4. TAB 1: SỬA CODE TAY + QUÉT & THAY LINK DISCORD / LOAD SCRIPT + LƯU
+-- ============================================================================
+local scannedList = {}
+
+local actionBar = Instance.new("Frame")
+actionBar.Size = UDim2.new(1, 0, 0, 24)
+actionBar.BackgroundTransparency = 1
+actionBar.Parent = pageCode
+
+local function makeToolBtn(txt, xPos, w, mintStyle)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.fromOffset(w, 24)
+	b.Position = UDim2.fromOffset(xPos, 0)
+	b.BackgroundColor3 = mintStyle and P_MINT_DIM or P_PANEL
+	b.TextColor3 = mintStyle and P_MINT or P_WHITE
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 9
+	b.Text = txt
+	b.BorderSizePixel = 0
+	b.Parent = actionBar
+	addRadius(b, 6)
+	addBorder(b, mintStyle and P_MINT or P_LINE, 1, 0.35)
+	return b
+end
+
+local btnScanLink  = makeToolBtn("🔍 Quét Link", 0, 72, false)
+local btnChangeUrl = makeToolBtn("🔗 Đổi Link", 76, 68, true)
+local btnCopySrc   = makeToolBtn("📋 Chép", 148, 52, false)
+local btnSaveSrc   = makeToolBtn("💾 Lưu", 204, 48, true)
+local btnExpDelta  = makeToolBtn("📤 delta/", 256, 56, false)
+
+local editorBox = Instance.new("TextBox")
+editorBox.Size = UDim2.new(1, 0, 1, -72)
+editorBox.Position = UDim2.fromOffset(0, 28)
+editorBox.BackgroundColor3 = P_PANEL
+editorBox.TextColor3 = Color3.fromRGB(167, 243, 208)
+editorBox.PlaceholderText = "Dán code để sửa tay trực tiếp, đổi link Discord / nút load script..."
+editorBox.PlaceholderColor3 = P_GRAY
+editorBox.Font = Enum.Font.Code
+editorBox.TextSize = 10
+editorBox.MultiLine = true
+editorBox.ClearTextOnFocus = false
+editorBox.TextXAlignment = Enum.TextXAlignment.Left
+editorBox.TextYAlignment = Enum.TextYAlignment.Top
+editorBox.Text = "-- GAU STUDIO V35 • Single File Neo-Mint Glass\nlocal discordLink = \"https://discord.gg/example\"\n-- loadstring(game:HttpGet(\"https://raw.githubusercontent.com/example/main.lua\"))()"
+editorBox.Parent = pageCode
+addRadius(editorBox, 7)
+addBorder(editorBox, P_LINE, 1, 0.35)
+local edPad = Instance.new("UIPadding", editorBox)
+edPad.PaddingLeft = UDim.new(0, 7)
+edPad.PaddingTop = UDim.new(0, 5)
+
+local cmdInput = Instance.new("TextBox")
+cmdInput.Size = UDim2.new(1, -72, 0, 24)
+cmdInput.Position = UDim2.new(0, 0, 1, -40)
+cmdInput.BackgroundColor3 = P_PANEL
+cmdInput.TextColor3 = P_WHITE
+cmdInput.PlaceholderText = "Lệnh nhanh: đổi discord, đổi link, xóa comment..."
+cmdInput.PlaceholderColor3 = P_GRAY
+cmdInput.Font = Enum.Font.Gotham
+cmdInput.TextSize = 10
+cmdInput.ClearTextOnFocus = false
+cmdInput.Parent = pageCode
+addRadius(cmdInput, 6)
+addBorder(cmdInput, P_LINE, 1, 0.35)
+Instance.new("UIPadding", cmdInput).PaddingLeft = UDim.new(0, 7)
+
+local btnApplyCmd = Instance.new("TextButton")
+btnApplyCmd.Size = UDim2.fromOffset(68, 24)
+btnApplyCmd.Position = UDim2.new(1, -68, 1, -40)
+btnApplyCmd.BackgroundColor3 = P_MINT
+btnApplyCmd.TextColor3 = Color3.fromRGB(8, 16, 14)
+btnApplyCmd.Font = Enum.Font.GothamBold
+btnApplyCmd.TextSize = 10
+btnApplyCmd.Text = "⚡ Sửa"
+btnApplyCmd.BorderSizePixel = 0
+btnApplyCmd.Parent = pageCode
+addRadius(btnApplyCmd, 6)
+
+local statusLbl = Instance.new("TextLabel")
+statusLbl.Size = UDim2.new(1, 0, 0, 14)
+statusLbl.Position = UDim2.new(0, 0, 1, -14)
+statusLbl.BackgroundTransparency = 1
+statusLbl.TextColor3 = P_MINT
+statusLbl.Font = Enum.Font.GothamMedium
+statusLbl.TextSize = 9
+statusLbl.TextXAlignment = Enum.TextXAlignment.Left
+statusLbl.TextTruncate = Enum.TextTruncate.AtEnd
+statusLbl.Text = "File đơn V35 sẵn sàng • Lưu vào AI GAU MODS STUDIO/<tên>.txt"
+statusLbl.Parent = pageCode
+
+local urlPop = Instance.new("Frame")
+urlPop.Size = UDim2.fromOffset(280, 142)
+urlPop.Position = UDim2.new(0.5, -140, 0.5, -71)
+urlPop.BackgroundColor3 = P_CARD
+urlPop.BorderSizePixel = 0
+urlPop.Visible = false
+urlPop.ZIndex = 25
+urlPop.Parent = mainCard
+addRadius(urlPop, 9)
+addBorder(urlPop, P_MINT, 1.2, 0.15)
+
+local urlPopTitle = Instance.new("TextLabel")
+urlPopTitle.Size = UDim2.new(1, -16, 0, 18)
+urlPopTitle.Position = UDim2.fromOffset(8, 6)
+urlPopTitle.BackgroundTransparency = 1
+urlPopTitle.Text = "🔗 Đổi Link Discord / Nút Load Script"
+urlPopTitle.TextColor3 = P_MINT
+urlPopTitle.Font = Enum.Font.GothamBold
+urlPopTitle.TextSize = 10
+urlPopTitle.TextXAlignment = Enum.TextXAlignment.Left
+urlPopTitle.ZIndex = 26
+urlPopTitle.Parent = urlPop
+
+local oldUrlBox = Instance.new("TextBox")
+oldUrlBox.Size = UDim2.new(1, -16, 0, 27)
+oldUrlBox.Position = UDim2.fromOffset(8, 27)
+oldUrlBox.BackgroundColor3 = P_BG
+oldUrlBox.TextColor3 = P_WHITE
+oldUrlBox.PlaceholderText = "Link hoặc chữ cũ..."
+oldUrlBox.Font = Enum.Font.Code
+oldUrlBox.TextSize = 10
+oldUrlBox.ClearTextOnFocus = false
+oldUrlBox.ZIndex = 26
+oldUrlBox.Parent = urlPop
+addRadius(oldUrlBox, 6)
+Instance.new("UIPadding", oldUrlBox).PaddingLeft = UDim.new(0, 6)
+
+local newUrlBox = Instance.new("TextBox")
+newUrlBox.Size = UDim2.new(1, -16, 0, 27)
+newUrlBox.Position = UDim2.fromOffset(8, 60)
+newUrlBox.BackgroundColor3 = P_BG
+newUrlBox.TextColor3 = P_MINT
+newUrlBox.PlaceholderText = "Link mới của bạn..."
+newUrlBox.Font = Enum.Font.Code
+newUrlBox.TextSize = 10
+newUrlBox.ClearTextOnFocus = false
+newUrlBox.ZIndex = 26
+newUrlBox.Parent = urlPop
+addRadius(newUrlBox, 6)
+Instance.new("UIPadding", newUrlBox).PaddingLeft = UDim.new(0, 6)
+
+local btnOkUrl = Instance.new("TextButton")
+btnOkUrl.Size = UDim2.new(0.5, -11, 0, 27)
+btnOkUrl.Position = UDim2.new(0, 8, 1, -35)
+btnOkUrl.BackgroundColor3 = P_MINT
+btnOkUrl.TextColor3 = Color3.fromRGB(8, 16, 14)
+btnOkUrl.Font = Enum.Font.GothamBold
+btnOkUrl.TextSize = 10
+btnOkUrl.Text = "Thay"
+btnOkUrl.BorderSizePixel = 0
+btnOkUrl.ZIndex = 26
+btnOkUrl.Parent = urlPop
+addRadius(btnOkUrl, 6)
+
+local btnNoUrl = Instance.new("TextButton")
+btnNoUrl.Size = UDim2.new(0.5, -11, 0, 27)
+btnNoUrl.Position = UDim2.new(0.5, 3, 1, -35)
+btnNoUrl.BackgroundColor3 = P_PANEL
+btnNoUrl.TextColor3 = P_WHITE
+btnNoUrl.Font = Enum.Font.GothamBold
+btnNoUrl.TextSize = 10
+btnNoUrl.Text = "Đóng"
+btnNoUrl.BorderSizePixel = 0
+btnNoUrl.ZIndex = 26
+btnNoUrl.Parent = urlPop
+addRadius(btnNoUrl, 6)
+
+btnChangeUrl.MouseButton1Click:Connect(function()
+	if oldUrlBox.Text:match("^%s*$") then
+		local found = extractUrls(editorBox.Text)
+		if found[1] then oldUrlBox.Text = found[1] end
+	end
+	urlPop.Visible = true
+end)
+
+btnNoUrl.MouseButton1Click:Connect(function()
+	urlPop.Visible = false
+end)
+
+btnOkUrl.MouseButton1Click:Connect(function()
+	local a = oldUrlBox.Text:match("^%s*(.-)%s*$")
+	local b = newUrlBox.Text:match("^%s*(.-)%s*$")
+	if a == "" or b == "" then return end
+	CUSTOM_LINK_MAP[a] = b
+	local out, n = plainReplaceAll(editorBox.Text, a, b)
+	editorBox.Text = out
+	for _, it in ipairs(scannedList) do
+		if it.oldVal == a then it.newVal = b end
+	end
+	urlPop.Visible = false
+	statusLbl.TextColor3 = P_MINT
+	statusLbl.Text = string.format("✅ Đã thay %d vị trí.", n)
+end)
+
+local savePop = Instance.new("Frame")
+savePop.Size = UDim2.fromOffset(260, 112)
+savePop.Position = UDim2.new(0.5, -130, 0.5, -56)
+savePop.BackgroundColor3 = P_CARD
+savePop.BorderSizePixel = 0
+savePop.Visible = false
+savePop.ZIndex = 25
+savePop.Parent = mainCard
+addRadius(savePop, 9)
+addBorder(savePop, P_MINT, 1.2, 0.15)
+
+local savePopLbl = Instance.new("TextLabel")
+savePopLbl.Size = UDim2.new(1, -16, 0, 18)
+savePopLbl.Position = UDim2.fromOffset(8, 6)
+savePopLbl.BackgroundTransparency = 1
+savePopLbl.Text = "💾 Lưu vào AI GAU MODS STUDIO/<tên>.txt"
+savePopLbl.TextColor3 = P_MINT
+savePopLbl.Font = Enum.Font.GothamBold
+savePopLbl.TextSize = 10
+savePopLbl.TextXAlignment = Enum.TextXAlignment.Left
+savePopLbl.ZIndex = 26
+savePopLbl.Parent = savePop
+
+local nameBox = Instance.new("TextBox")
+nameBox.Size = UDim2.new(1, -16, 0, 27)
+nameBox.Position = UDim2.fromOffset(8, 28)
+nameBox.BackgroundColor3 = P_BG
+nameBox.TextColor3 = P_WHITE
+nameBox.Font = Enum.Font.Code
+nameBox.TextSize = 10
+nameBox.ClearTextOnFocus = false
+nameBox.Text = "gau_script"
+nameBox.ZIndex = 26
+nameBox.Parent = savePop
+addRadius(nameBox, 6)
+Instance.new("UIPadding", nameBox).PaddingLeft = UDim.new(0, 6)
+
+local btnOkSave = Instance.new("TextButton")
+btnOkSave.Size = UDim2.new(0.5, -11, 0, 27)
+btnOkSave.Position = UDim2.new(0, 8, 1, -35)
+btnOkSave.BackgroundColor3 = P_MINT
+btnOkSave.TextColor3 = Color3.fromRGB(8, 16, 14)
+btnOkSave.Font = Enum.Font.GothamBold
+btnOkSave.TextSize = 10
+btnOkSave.Text = "Lưu"
+btnOkSave.BorderSizePixel = 0
+btnOkSave.ZIndex = 26
+btnOkSave.Parent = savePop
+addRadius(btnOkSave, 6)
+
+local btnNoSave = Instance.new("TextButton")
+btnNoSave.Size = UDim2.new(0.5, -11, 0, 27)
+btnNoSave.Position = UDim2.new(0.5, 3, 1, -35)
+btnNoSave.BackgroundColor3 = P_PANEL
+btnNoSave.TextColor3 = P_WHITE
+btnNoSave.Font = Enum.Font.GothamBold
+btnNoSave.TextSize = 10
+btnNoSave.Text = "Hủy"
+btnNoSave.BorderSizePixel = 0
+btnNoSave.ZIndex = 26
+btnNoSave.Parent = savePop
+addRadius(btnNoSave, 6)
+
+btnSaveSrc.MouseButton1Click:Connect(function()
+	savePop.Visible = true
+	nameBox:CaptureFocus()
+end)
+
+btnNoSave.MouseButton1Click:Connect(function()
+	savePop.Visible = false
+end)
+
+btnOkSave.MouseButton1Click:Connect(function()
+	local ok, msg = saveToAiGauModsStudio(nameBox.Text, editorBox.Text)
+	savePop.Visible = false
+	statusLbl.TextColor3 = ok and P_MINT or Color3.fromRGB(251, 113, 133)
+	statusLbl.Text = (ok and "✅ " or "❌ ") .. msg
+end)
+
+btnCopySrc.MouseButton1Click:Connect(function()
+	local ok = copyToClipboard(editorBox.Text)
+	statusLbl.TextColor3 = ok and P_MINT or Color3.fromRGB(251, 113, 133)
+	statusLbl.Text = ok and "📋 Đã sao chép code." or "Lỗi clipboard."
+end)
+
+btnScanLink.MouseButton1Click:Connect(function()
+	scannedList = scanTextAndLinks(editorBox.Text)
+	local lines = {
+		"-- GAU V35 QUÉT VĂN BẢN, LINK DISCORD & LOAD SCRIPT (" .. tostring(#scannedList) .. " mục)",
+		"local TARGET_REPLACEMENTS = {",
+	}
+	for _, it in ipairs(scannedList) do
+		table.insert(lines, string.format('\t[%q] = %q, -- [%s | %s]', it.oldVal, it.newVal, it.kind, it.loc))
+	end
+	table.insert(lines, "}")
+	editorBox.Text = table.concat(lines, "\n")
+	statusLbl.TextColor3 = P_MINT
+	statusLbl.Text = "🔍 Quét xong " .. tostring(#scannedList) .. " mục."
+end)
+
+btnApplyCmd.MouseButton1Click:Connect(function()
+	local ok, updated, summary, ms = quickModifyCode(editorBox.Text, cmdInput.Text)
+	if ok then
+		editorBox.Text = updated
+		statusLbl.TextColor3 = P_MINT
+		statusLbl.Text = string.format("✅ (%dms) %s", ms, summary)
+	else
+		statusLbl.TextColor3 = Color3.fromRGB(251, 191, 36)
+		statusLbl.Text = updated
+	end
+end)
+
+btnExpDelta.MouseButton1Click:Connect(function()
+	local expData = buildExportScript(scannedList, editorBox.Text)
+	local ok, msg = writeTextFile("delta", "gau_v35_export_" .. tostring(os.time()), expData)
+	copyToClipboard(expData)
+	statusLbl.TextColor3 = ok and P_MINT or Color3.fromRGB(251, 191, 36)
+	statusLbl.Text = (ok and "📤 " or "📋 ") .. msg
+end)
+
+-- ============================================================================
+-- 5. TAB 2: QUÉT ẢNH + XEM TRƯỚC LIVE + CHÉP NHANH ID & CODE
+-- ============================================================================
+local imgHeader = Instance.new("Frame")
+imgHeader.Size = UDim2.new(1, 0, 0, 26)
+imgHeader.BackgroundTransparency = 1
+imgHeader.Parent = pageImg
+
+local btnScanImg = Instance.new("TextButton")
+btnScanImg.Size = UDim2.fromOffset(76, 26)
+btnScanImg.BackgroundColor3 = P_MINT
+btnScanImg.TextColor3 = Color3.fromRGB(8, 16, 14)
+btnScanImg.Font = Enum.Font.GothamBold
+btnScanImg.TextSize = 10
+btnScanImg.Text = "🔍 Quét Ảnh"
+btnScanImg.BorderSizePixel = 0
+btnScanImg.Parent = imgHeader
+addRadius(btnScanImg, 6)
+
+local idPreviewBox = Instance.new("TextBox")
+idPreviewBox.Size = UDim2.new(1, -120, 1, 0)
+idPreviewBox.Position = UDim2.fromOffset(80, 0)
+idPreviewBox.BackgroundColor3 = P_PANEL
+idPreviewBox.TextColor3 = P_WHITE
+idPreviewBox.PlaceholderText = "Dán ID ảnh để xem trước..."
+idPreviewBox.Font = Enum.Font.Code
+idPreviewBox.TextSize = 10
+idPreviewBox.ClearTextOnFocus = false
+idPreviewBox.Text = DEFAULT_PREVIEW_ID
+idPreviewBox.Parent = imgHeader
+addRadius(idPreviewBox, 6)
+addBorder(idPreviewBox, P_LINE, 1, 0.35)
+Instance.new("UIPadding", idPreviewBox).PaddingLeft = UDim.new(0, 6)
+
+local thumbBox = Instance.new("ImageLabel")
+thumbBox.Size = UDim2.fromOffset(36, 26)
+thumbBox.Position = UDim2.new(1, -36, 0, 0)
+thumbBox.BackgroundColor3 = P_PANEL
+thumbBox.Image = DEFAULT_PREVIEW_ID
+thumbBox.ScaleType = Enum.ScaleType.Fit
+thumbBox.Parent = imgHeader
+addRadius(thumbBox, 6)
+addBorder(thumbBox, P_MINT, 1, 0.3)
+
+idPreviewBox:GetPropertyChangedSignal("Text"):Connect(function()
+	local uri = normalizeAssetUri(idPreviewBox.Text)
+	if uri then
+		pcall(function() thumbBox.Image = uri end)
+		task.spawn(function() pcall(function() ContentProvider:PreloadAsync({ thumbBox }) end) end)
+	end
+end)
+
+local imgListScroll = Instance.new("ScrollingFrame")
+imgListScroll.Size = UDim2.new(1, 0, 1, -30)
+imgListScroll.Position = UDim2.fromOffset(0, 30)
+imgListScroll.BackgroundTransparency = 1
+imgListScroll.ScrollBarThickness = 3
+imgListScroll.ScrollBarImageColor3 = P_MINT
+imgListScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+imgListScroll.Parent = pageImg
+
+local imgLay = Instance.new("UIListLayout", imgListScroll)
+imgLay.Padding = UDim.new(0, 5)
+imgLay:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+	imgListScroll.CanvasSize = UDim2.new(0, 0, 0, imgLay.AbsoluteContentSize.Y + 6)
+end)
+
+btnScanImg.MouseButton1Click:Connect(function()
+	for _, ch in ipairs(imgListScroll:GetChildren()) do
+		if not ch:IsA("UIListLayout") then ch:Destroy() end
+	end
+	local items = scanImageAssets(editorBox.Text)
+	for _, it in ipairs(items) do
+		local card = Instance.new("Frame")
+		card.Size = UDim2.new(1, -4, 0, 44)
+		card.BackgroundColor3 = P_PANEL
+		card.BorderSizePixel = 0
+		card.Parent = imgListScroll
+		addRadius(card, 7)
+		addBorder(card, P_LINE, 1, 0.35)
+
+		local pic = Instance.new("ImageLabel")
+		pic.Size = UDim2.fromOffset(34, 34)
+		pic.Position = UDim2.new(0, 5, 0.5, -17)
+		pic.BackgroundColor3 = P_BG
+		pic.Image = it.asset
+		pic.ScaleType = Enum.ScaleType.Fit
+		pic.Parent = card
+		addRadius(pic, 5)
+
+		local info = Instance.new("TextLabel")
+		info.Size = UDim2.new(1, -134, 1, -4)
+		info.Position = UDim2.fromOffset(44, 2)
+		info.BackgroundTransparency = 1
+		info.TextColor3 = P_WHITE
+		info.Font = Enum.Font.Code
+		info.TextSize = 9
+		info.TextWrapped = true
+		info.TextXAlignment = Enum.TextXAlignment.Left
+		info.Text = it.id .. "\n" .. it.codeLine
+		info.Parent = card
+
+		local copyIdBtn = Instance.new("TextButton")
+		copyIdBtn.Size = UDim2.fromOffset(36, 22)
+		copyIdBtn.Position = UDim2.new(1, -82, 0.5, -11)
+		copyIdBtn.BackgroundColor3 = P_BG
+		copyIdBtn.TextColor3 = P_MINT
+		copyIdBtn.Font = Enum.Font.GothamBold
+		copyIdBtn.TextSize = 9
+		copyIdBtn.Text = "ID"
+		copyIdBtn.BorderSizePixel = 0
+		copyIdBtn.Parent = card
+		addRadius(copyIdBtn, 5)
+		copyIdBtn.MouseButton1Click:Connect(function()
+			copyToClipboard(it.asset)
+			idPreviewBox.Text = it.asset
+			copyIdBtn.Text = "✓"
+			task.delay(0.9, function() if copyIdBtn and copyIdBtn.Parent then copyIdBtn.Text = "ID" end end)
+		end)
+
+		local copyCodeBtn = Instance.new("TextButton")
+		copyCodeBtn.Size = UDim2.fromOffset(40, 22)
+		copyCodeBtn.Position = UDim2.new(1, -42, 0.5, -11)
+		copyCodeBtn.BackgroundColor3 = P_MINT_DIM
+		copyCodeBtn.TextColor3 = P_MINT
+		copyCodeBtn.Font = Enum.Font.GothamBold
+		copyCodeBtn.TextSize = 9
+		copyCodeBtn.Text = "Code"
+		copyCodeBtn.BorderSizePixel = 0
+		copyCodeBtn.Parent = card
+		addRadius(copyCodeBtn, 5)
+		copyCodeBtn.MouseButton1Click:Connect(function()
+			copyToClipboard(it.codeLine)
+			copyCodeBtn.Text = "✓"
+			task.delay(0.9, function() if copyCodeBtn and copyCodeBtn.Parent then copyCodeBtn.Text = "Code" end end)
+		end)
+	end
+end)
+
+-- ============================================================================
+-- 6. TAB 3: CHAT AI ĐA NGÔN NGỮ TRỰC TIẾP + [Sao chép] & [Lưu]
+-- ============================================================================
+local msgScroll = Instance.new("ScrollingFrame")
+msgScroll.Size = UDim2.new(1, 0, 1, -28)
+msgScroll.Position = UDim2.fromOffset(0, 0)
+msgScroll.BackgroundColor3 = P_PANEL
+msgScroll.BorderSizePixel = 0
+msgScroll.ScrollBarThickness = 3
+msgScroll.ScrollBarImageColor3 = P_MINT
+msgScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+msgScroll.Parent = pageAi
+addRadius(msgScroll, 7)
+addBorder(msgScroll, P_LINE, 1, 0.35)
+
+local mPad = Instance.new("UIPadding", msgScroll)
+mPad.PaddingTop = UDim.new(0, 6)
+mPad.PaddingBottom = UDim.new(0, 6)
+mPad.PaddingLeft = UDim.new(0, 6)
+mPad.PaddingRight = UDim.new(0, 6)
+
+local mLay = Instance.new("UIListLayout", msgScroll)
+mLay.SortOrder = Enum.SortOrder.LayoutOrder
+mLay.Padding = UDim.new(0, 6)
+mLay:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+	msgScroll.CanvasSize = UDim2.new(0, 0, 0, mLay.AbsoluteContentSize.Y + 12)
+end)
+
+local orderSeq = 0
+
+local function addUserBubble(txt)
+	orderSeq += 1
+	local holder = Instance.new("Frame")
+	holder.LayoutOrder = orderSeq
+	holder.BackgroundTransparency = 1
+	holder.AutomaticSize = Enum.AutomaticSize.Y
+	holder.Size = UDim2.new(1, -4, 0, 0)
+	holder.Parent = msgScroll
+
+	local bub = Instance.new("TextLabel")
+	bub.BackgroundColor3 = P_MINT_DIM
+	bub.TextColor3 = P_WHITE
+	bub.Font = Enum.Font.Gotham
+	bub.TextSize = 10
+	bub.TextWrapped = true
+	bub.TextXAlignment = Enum.TextXAlignment.Left
+	bub.AutomaticSize = Enum.AutomaticSize.Y
+	bub.Size = UDim2.new(0.84, 0, 0, 0)
+	bub.Position = UDim2.new(0.16, 0, 0, 0)
+	bub.Text = tostring(txt)
+	bub.Parent = holder
+	addRadius(bub, 7)
+	local p = Instance.new("UIPadding", bub)
+	p.PaddingTop = UDim.new(0, 5)
+	p.PaddingBottom = UDim.new(0, 5)
+	p.PaddingLeft = UDim.new(0, 7)
+	p.PaddingRight = UDim.new(0, 7)
+
+	task.defer(function()
+		msgScroll.CanvasPosition = Vector2.new(0, math.max(0, mLay.AbsoluteContentSize.Y))
+	end)
+end
+
+local function addAiBubble(titleStr, replyStr)
+	orderSeq += 1
+	local box = Instance.new("Frame")
+	box.LayoutOrder = orderSeq
+	box.BackgroundColor3 = P_CARD
+	box.BorderSizePixel = 0
+	box.AutomaticSize = Enum.AutomaticSize.Y
+	box.Size = UDim2.new(1, -4, 0, 0)
+	box.Parent = msgScroll
+	addRadius(box, 7)
+	addBorder(box, P_MINT, 1, 0.38)
+
+	local pad = Instance.new("UIPadding", box)
+	pad.PaddingTop = UDim.new(0, 5)
+	pad.PaddingBottom = UDim.new(0, 5)
+	pad.PaddingLeft = UDim.new(0, 7)
+	pad.PaddingRight = UDim.new(0, 7)
+
+	local lay = Instance.new("UIListLayout", box)
+	lay.SortOrder = Enum.SortOrder.LayoutOrder
+	lay.Padding = UDim.new(0, 4)
+
+	local hLbl = Instance.new("TextLabel")
+	hLbl.LayoutOrder = 1
+	hLbl.BackgroundTransparency = 1
+	hLbl.TextColor3 = P_MINT
+	hLbl.Font = Enum.Font.GothamBold
+	hLbl.TextSize = 9
+	hLbl.TextXAlignment = Enum.TextXAlignment.Left
+	hLbl.Size = UDim2.new(1, 0, 0, 12)
+	hLbl.Text = tostring(titleStr)
+	hLbl.Parent = box
+
+	local rLbl = Instance.new("TextLabel")
+	rLbl.LayoutOrder = 2
+	rLbl.BackgroundTransparency = 1
+	rLbl.TextColor3 = P_WHITE
+	rLbl.Font = Enum.Font.Code
+	rLbl.TextSize = 10
+	rLbl.TextWrapped = true
+	rLbl.TextXAlignment = Enum.TextXAlignment.Left
+	rLbl.AutomaticSize = Enum.AutomaticSize.Y
+	rLbl.Size = UDim2.new(1, 0, 0, 0)
+	rLbl.Text = tostring(replyStr)
+	rLbl.Parent = box
+
+	local foot = Instance.new("Frame")
+	foot.LayoutOrder = 3
+	foot.BackgroundTransparency = 1
+	foot.Size = UDim2.new(1, 0, 0, 20)
+	foot.Parent = box
+
+	local fLay = Instance.new("UIListLayout", foot)
+	fLay.FillDirection = Enum.FillDirection.Horizontal
+	fLay.HorizontalAlignment = Enum.HorizontalAlignment.Right
+	fLay.Padding = UDim.new(0, 5)
+
+	local cpBtn = Instance.new("TextButton")
+	cpBtn.LayoutOrder = 1
+	cpBtn.Size = UDim2.fromOffset(64, 19)
+	cpBtn.BackgroundColor3 = P_BG
+	cpBtn.TextColor3 = P_MINT
+	cpBtn.Font = Enum.Font.GothamBold
+	cpBtn.TextSize = 9
+	cpBtn.Text = "Sao chép"
+	cpBtn.BorderSizePixel = 0
+	cpBtn.Parent = foot
+	addRadius(cpBtn, 5)
+
+	local svBtn = Instance.new("TextButton")
+	svBtn.LayoutOrder = 2
+	svBtn.Size = UDim2.fromOffset(48, 19)
+	svBtn.BackgroundColor3 = P_MINT
+	svBtn.TextColor3 = Color3.fromRGB(8, 16, 14)
+	svBtn.Font = Enum.Font.GothamBold
+	svBtn.TextSize = 9
+	svBtn.Text = "Lưu"
+	svBtn.BorderSizePixel = 0
+	svBtn.Parent = foot
+	addRadius(svBtn, 5)
+
+	cpBtn.MouseButton1Click:Connect(function()
+		local ok = copyToClipboard(rLbl.Text)
+		cpBtn.Text = ok and "Đã chép!" or "Lỗi"
+		task.delay(1, function() if cpBtn and cpBtn.Parent then cpBtn.Text = "Sao chép" end end)
+	end)
+
+	svBtn.MouseButton1Click:Connect(function()
+		local ok = saveToAiGauModsStudio("gau_ai_" .. os.date("%H%M%S"), rLbl.Text)
+		svBtn.Text = ok and "Đã lưu!" or "Lỗi"
+		task.delay(1, function() if svBtn and svBtn.Parent then svBtn.Text = "Lưu" end end)
+	end)
+
+	task.defer(function()
+		msgScroll.CanvasPosition = Vector2.new(0, math.max(0, mLay.AbsoluteContentSize.Y))
+	end)
+end
+
+local askBox = Instance.new("TextBox")
+askBox.Size = UDim2.new(1, -56, 0, 24)
+askBox.Position = UDim2.new(0, 0, 1, -24)
+askBox.BackgroundColor3 = P_PANEL
+askBox.TextColor3 = P_WHITE
+askBox.PlaceholderText = "Hỏi GAU AI (Việt / Anh / Nhật / Hàn / Trung)..."
+askBox.PlaceholderColor3 = P_GRAY
+askBox.Font = Enum.Font.Gotham
+askBox.TextSize = 10
+askBox.ClearTextOnFocus = false
+askBox.Parent = pageAi
+addRadius(askBox, 6)
+addBorder(askBox, P_LINE, 1, 0.35)
+Instance.new("UIPadding", askBox).PaddingLeft = UDim.new(0, 7)
+
+local btnSendAsk = Instance.new("TextButton")
+btnSendAsk.Size = UDim2.fromOffset(52, 24)
+btnSendAsk.Position = UDim2.new(1, -52, 1, -24)
+btnSendAsk.BackgroundColor3 = P_MINT
+btnSendAsk.TextColor3 = Color3.fromRGB(8, 16, 14)
+btnSendAsk.Font = Enum.Font.GothamBold
+btnSendAsk.TextSize = 10
+btnSendAsk.Text = "Gửi"
+btnSendAsk.BorderSizePixel = 0
+btnSendAsk.Parent = pageAi
+addRadius(btnSendAsk, 6)
+
+addAiBubble(
+	"✦ GAU AI V35 • Single File Ready",
+	"Đã gộp sẵn toàn bộ AI đa ngôn ngữ (Việt/Anh/Nhật/Hàn/Trung...), nhớ tên/ghi chú, sinh FULL script & tự sửa code trong 1 file duy nhất — không cần tải file 2 nữa! 😊✨"
+)
+
+btnSendAsk.MouseButton1Click:Connect(function()
+	local q = askBox.Text:match("^%s*(.-)%s*$")
+	if q == "" then return end
+	askBox.Text = ""
+	addUserBubble(q)
+	local t0 = os.clock()
+	local t, a = smartChat(q)
+	local ms = math.max(1, math.floor((os.clock() - t0) * 1000))
+	addAiBubble(string.format("%s (%dms)", t, ms), a)
+end)
+
+-- ============================================================================
+-- 7. KÉO THẢ CỬA SỔ & NÚT NỔI TRÊN ĐIỆN THOẠI / PC
+-- ============================================================================
+local moveWin, winOrigin, winStart = false, nil, nil
+topBar.InputBegan:Connect(function(inp)
+	if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+		moveWin = true
+		winOrigin = inp.Position
+		winStart = mainCard.Position
+	end
+end)
+
+exitBtn.MouseButton1Click:Connect(function()
+	mainCard.Visible = false
+end)
+
+local movePill, pillDragged, pillOrigin, pillStart = false, false, nil, nil
+floatPill.InputBegan:Connect(function(inp)
+	if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+		movePill = true
+		pillDragged = false
+		pillOrigin = inp.Position
+		pillStart = floatPill.Position
+	end
+end)
+
+UserInputService.InputChanged:Connect(function(inp)
+	if inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch then
+		if moveWin then
+			local d = inp.Position - winOrigin
+			mainCard.Position = UDim2.new(winStart.X.Scale, winStart.X.Offset + d.X, winStart.Y.Scale, winStart.Y.Offset + d.Y)
+		end
+		if movePill then
+			local d = inp.Position - pillOrigin
+			if d.Magnitude > 8 then pillDragged = true end
+			floatPill.Position = UDim2.new(pillStart.X.Scale, pillStart.X.Offset + d.X, pillStart.Y.Scale, pillStart.Y.Offset + d.Y)
+		end
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(inp)
+	if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+		moveWin = false
+		if movePill then
+			movePill = false
+			if not pillDragged then
+				mainCard.Visible = not mainCard.Visible
+			end
+		end
+	end
+end)
